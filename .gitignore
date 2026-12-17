@@ -20,10 +20,6 @@ dist/
 build/
 *.egg-info/
 
-# Test files (temporary)
-test_*.py
-*_test.py
-
 # IDE files
 .vscode/
 .idea/
