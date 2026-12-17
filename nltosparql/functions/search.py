@@ -2,7 +2,7 @@
 
 from typing import Dict, List, Optional, Any
 from .base import BaseFunction, FunctionDefinition, FunctionParameter, FunctionResult
-from ..sparql.qlever_client import QLeverClient
+from ..sparql.backend import endpoint_for, open_client
 
 
 class SearchEntityFunction(BaseFunction):
@@ -95,14 +95,7 @@ class SearchEntityFunction(BaseFunction):
             # For other knowledge graphs, use SPARQL search
             else:
                 # Get endpoint URL from config
-                import yaml
-                import os
-                config_path = os.path.join(os.path.dirname(__file__), "../../config/default.yaml")
-                with open(config_path, 'r') as f:
-                    config = yaml.safe_load(f)
-                
-                endpoints = config.get('endpoints', {})
-                endpoint_url = endpoints.get(kg)
+                endpoint_url = endpoint_for(kg)
                 
                 if not endpoint_url:
                     return FunctionResult(
@@ -139,7 +132,7 @@ class SearchEntityFunction(BaseFunction):
                 LIMIT {limit}
                 """
                 
-                async with QLeverClient(endpoint_url) as client:
+                async with open_client(endpoint_url) as client:
                     result = await client.execute_query(search_query)
                     
                     if result.success and result.results:
@@ -235,14 +228,7 @@ class SearchPropertyFunction(BaseFunction):
         
         try:
             # Get endpoint URL from config
-            import yaml
-            import os
-            config_path = os.path.join(os.path.dirname(__file__), "../../config/default.yaml")
-            with open(config_path, 'r') as f:
-                config = yaml.safe_load(f)
-            
-            endpoints = config.get('endpoints', {})
-            endpoint_url = endpoints.get(kg)
+            endpoint_url = endpoint_for(kg)
             
             if not endpoint_url:
                 return FunctionResult(
@@ -282,7 +268,7 @@ class SearchPropertyFunction(BaseFunction):
             LIMIT {limit}
             """
             
-            async with QLeverClient(endpoint_url) as client:
+            async with open_client(endpoint_url) as client:
                 result = await client.execute_query(search_query)
                 
                 if result.success and result.results:
@@ -391,14 +377,7 @@ class ListTriplesFunction(BaseFunction):
         
         try:
             # Get endpoint URL from config
-            import yaml
-            import os
-            config_path = os.path.join(os.path.dirname(__file__), "../../config/default.yaml")
-            with open(config_path, 'r') as f:
-                config = yaml.safe_load(f)
-            
-            endpoints = config.get('endpoints', {})
-            endpoint_url = endpoints.get(kg)
+            endpoint_url = endpoint_for(kg)
             
             if not endpoint_url:
                 return FunctionResult(
@@ -437,7 +416,7 @@ class ListTriplesFunction(BaseFunction):
             LIMIT {limit}
             """
             
-            async with QLeverClient(endpoint_url) as client:
+            async with open_client(endpoint_url) as client:
                 result = await client.execute_query(query)
                 
                 if result.success:
@@ -512,14 +491,7 @@ class ExecuteQueryFunction(BaseFunction):
         
         try:
             # Get endpoint URL from config
-            import yaml
-            import os
-            config_path = os.path.join(os.path.dirname(__file__), "../../config/default.yaml")
-            with open(config_path, 'r') as f:
-                config = yaml.safe_load(f)
-            
-            endpoints = config.get('endpoints', {})
-            endpoint_url = endpoints.get(kg)
+            endpoint_url = endpoint_for(kg)
             
             if not endpoint_url:
                 return FunctionResult(
@@ -532,7 +504,7 @@ class ExecuteQueryFunction(BaseFunction):
             if limit and "LIMIT" not in query.upper():
                 query = f"{query} LIMIT {limit}"
             
-            async with QLeverClient(endpoint_url) as client:
+            async with open_client(endpoint_url) as client:
                 result = await client.execute_query(query)
                 
                 if result.success:

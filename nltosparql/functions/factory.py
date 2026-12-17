@@ -90,6 +90,14 @@ class FunctionRegistryFactory:
         self._registry_cache.clear()
 
 
+def default_functions(kg_name: str = "generic") -> Dict[str, BaseFunction]:
+    """A fresh set of the standard functions for a knowledge graph (not cached, so a
+    caller may add or remove functions without affecting other registries)."""
+    factory = FunctionRegistryFactory()
+    creator = factory._kg_function_sets.get(kg_name, factory._kg_function_sets['generic'])
+    return creator()
+
+
 # Global factory instance
 _factory_instance: Optional[FunctionRegistryFactory] = None
 

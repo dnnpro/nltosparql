@@ -2,7 +2,7 @@
 
 from typing import Dict, List, Optional, Any
 from .base import BaseFunction, FunctionDefinition, FunctionParameter, FunctionResult
-from ..sparql.qlever_client import QLeverClient
+from ..sparql.backend import endpoint_for, open_client
 
 
 class GetEntityPropertiesFunction(BaseFunction):
@@ -87,14 +87,7 @@ class GetEntityPropertiesFunction(BaseFunction):
         
         try:
             # Get endpoint URL from config
-            import yaml
-            import os
-            config_path = os.path.join(os.path.dirname(__file__), "../../config/default.yaml")
-            with open(config_path, 'r') as f:
-                config = yaml.safe_load(f)
-            
-            endpoints = config.get('endpoints', {})
-            endpoint_url = endpoints.get(kg)
+            endpoint_url = endpoint_for(kg)
             
             if not endpoint_url:
                 return FunctionResult(
@@ -113,7 +106,7 @@ class GetEntityPropertiesFunction(BaseFunction):
             LIMIT 500
             """
             
-            async with QLeverClient(endpoint_url) as client:
+            async with open_client(endpoint_url) as client:
                 # Get properties
                 properties_result = await client.execute_query(properties_query)
                 
@@ -331,14 +324,7 @@ class FindRelationshipPathsFunction(BaseFunction):
         
         try:
             # Get endpoint URL from config
-            import yaml
-            import os
-            config_path = os.path.join(os.path.dirname(__file__), "../../config/default.yaml")
-            with open(config_path, 'r') as f:
-                config = yaml.safe_load(f)
-            
-            endpoints = config.get('endpoints', {})
-            endpoint_url = endpoints.get(kg)
+            endpoint_url = endpoint_for(kg)
             
             if not endpoint_url:
                 return FunctionResult(
@@ -379,7 +365,7 @@ class FindRelationshipPathsFunction(BaseFunction):
             # For longer paths, we'd need a more complex query
             # This is a simplified version for demonstration
             
-            async with QLeverClient(endpoint_url) as client:
+            async with open_client(endpoint_url) as client:
                 result = await client.execute_query(path_query)
                 
                 if result.success:
@@ -493,14 +479,7 @@ class ExplorePropertyValuesFunction(BaseFunction):
         
         try:
             # Get endpoint URL from config
-            import yaml
-            import os
-            config_path = os.path.join(os.path.dirname(__file__), "../../config/default.yaml")
-            with open(config_path, 'r') as f:
-                config = yaml.safe_load(f)
-            
-            endpoints = config.get('endpoints', {})
-            endpoint_url = endpoints.get(kg)
+            endpoint_url = endpoint_for(kg)
             
             if not endpoint_url:
                 return FunctionResult(
@@ -539,7 +518,7 @@ class ExplorePropertyValuesFunction(BaseFunction):
             }}
             """
             
-            async with QLeverClient(endpoint_url) as client:
+            async with open_client(endpoint_url) as client:
                 # Get examples
                 examples_result = await client.execute_query(query)
                 

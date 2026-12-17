@@ -10,6 +10,7 @@ from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from ..settings import list_ontologies
 from ..utils.system_init import create_agent, load_config
 
 app = FastAPI(title="NLtoSPARQL Web", version="0.1.0")
@@ -51,10 +52,7 @@ async def get_config():
     endpoints = config.get("endpoints", {})
 
     # Ontologies
-    ontologies_dir = os.path.join(os.path.dirname(__file__), "../../ontologies")
-    ontologies = []
-    if os.path.isdir(ontologies_dir):
-        ontologies = [f for f in os.listdir(ontologies_dir) if f.endswith(".ttl")]
+    ontologies = list_ontologies()
 
     return {
         "providers": providers,
@@ -129,7 +127,7 @@ def main():
     """Entry point for the web server."""
     import uvicorn
 
-    uvicorn.run("src.web.app:app", host="0.0.0.0", port=8419, reload=False)
+    uvicorn.run("nltosparql.web.app:app", host="0.0.0.0", port=8419, reload=False)
 
 
 if __name__ == "__main__":

@@ -15,7 +15,7 @@ A proof-of-concept system for generating SPARQL queries from natural language in
 The system follows a modular architecture:
 
 ```
-src/
+nltosparql/
 ├── llm/              # LLM provider implementations
 ├── functions/        # Function-calling system
 ├── sparql/          # SPARQL execution and validation
@@ -44,7 +44,7 @@ cp .env.example .env
 
 ## Configuration
 
-Edit `config/default.yaml` or set environment variables:
+Edit `nltosparql/default.yaml`, point `NLTOSPARQL_CONFIG` to your own copy, or set environment variables:
 
 - `OLLAMA_HOST`: Ollama server URL (default: http://localhost:11434)
 - `QLEVER_ENDPOINT`: Default QLever endpoint
@@ -100,6 +100,26 @@ nltosparql endpoints test --endpoint wikidata
 nltosparql interactive
 ```
 
+## Library Use
+
+Other applications can call the agent directly and route its SPARQL through their own backend:
+
+```python
+from nltosparql.api import generate_query
+
+result = await generate_query(
+    "Which paintings were made after 1990?",
+    llm=llm_client,              # any nltosparql.llm.base.BaseLLM
+    backend=my_backend,          # optional: any object with async execute_query(query, limit, timeout) -> SPARQLResult
+    ontology_text=schema_text,   # optional schema context
+    instructions="...",          # optional extra prompt section (query dialect, conventions)
+    extra_functions=[...],       # optional extra tools (BaseFunction)
+)
+result["status"], result["result"]["sparql_query"]
+```
+
+Without `backend`, `kg` must name an endpoint in the configuration.
+
 ## Function-Calling System
 
 The system provides the following functions for LLMs to explore knowledge graphs:
@@ -129,19 +149,20 @@ pytest tests/
 ### Code Style
 
 ```bash
-black src/
-isort src/
-mypy src/
+black nltosparql/
+isort nltosparql/
+mypy nltosparql/
 ```
 
 ## Project Structure
 
-- `src/llm/`: LLM provider implementations (OpenAI-like, Ollama)
-- `src/functions/`: Function definitions and registry
-- `src/sparql/`: QLever client and query validation
-- `src/agent/`: Reasoning agent pattern
-- `src/cli/`: Command-line interface
-- `config/`: Configuration files
+- `nltosparql/llm/`: LLM provider implementations (OpenAI-like, Ollama)
+- `nltosparql/functions/`: Function definitions and registry
+- `nltosparql/sparql/`: QLever client and query validation
+- `nltosparql/agent/`: Reasoning agent pattern
+- `nltosparql/cli/`: Command-line interface
+- `nltosparql/default.yaml`: default configuration
+- `nltosparql/api.py`: library entry point
 
 ## License
 

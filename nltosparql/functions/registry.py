@@ -2,14 +2,18 @@
 
 from typing import Dict, List, Optional, Any
 from .base import BaseFunction, FunctionResult
+from ..sparql.backend import SparqlBackend, using_backend
 
 
 class FunctionRegistry:
     """Registry for managing functions that can be called by the LLM."""
     
-    def __init__(self, kg_name: str = "wikidata"):
+    def __init__(self, kg_name: str = "wikidata", backend: Optional[SparqlBackend] = None):
+        """`backend`, when given, runs the functions' SPARQL instead of the endpoint
+        configured for `kg_name` (see sparql/backend.py)."""
         self._functions: Dict[str, BaseFunction] = {}
         self.kg_name = kg_name
+        self.backend = backend
     
     def register(self, function: BaseFunction) -> None:
         """
@@ -93,8 +97,8 @@ class FunctionRegistry:
         
         try:
             # Execute the function with kg_name from registry
-            result = await function.execute(**arguments, kg=self.kg_name)
-            return result
+            with using_backend(self.backend):
+                return await function.execute(**arguments, kg=self.kg_name)
         except Exception as e:
             return FunctionResult(
                 success=False,

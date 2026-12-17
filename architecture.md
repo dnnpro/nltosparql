@@ -65,8 +65,8 @@ graph TB
 
 | Component | File | Purpose |
 |-----------|------|---------|
-| AgentOrchestrator | src/agent/orchestrator.py | Main loop: LLM → functions → LLM |
-| FunctionRegistry | src/functions/registry.py | Register & execute functions |
-| LLM Clients | src/llm/*.py | Ollama / OpenRouter wrappers |
-| WikidataClient | src/sparql/wikidata_search_client.py | Entity/property search |
-| QLeverClient | src/sparql/qlever_client.py | SPARQL query execution |
+| AgentOrchestrator | nltosparql/agent/orchestrator.py | Main loop: LLM → functions → LLM |
+| FunctionRegistry | nltosparql/functions/registry.py | Register & execute functions |
+| LLM Clients | nltosparql/llm/*.py | Ollama / OpenRouter wrappers |
+| WikidataClient | nltosparql/sparql/wikidata_search_client.py | Entity/property search |
+| QLeverClient | nltosparql/sparql/qlever_client.py | SPARQL query execution |

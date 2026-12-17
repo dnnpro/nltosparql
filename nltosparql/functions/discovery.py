@@ -2,7 +2,7 @@
 
 from typing import Dict, List, Optional, Any
 from .base import BaseFunction, FunctionDefinition, FunctionParameter, FunctionResult
-from ..sparql.qlever_client import QLeverClient
+from ..sparql.backend import endpoint_for, open_client
 
 
 class DiscoverPropertiesFunction(BaseFunction):
@@ -74,14 +74,7 @@ class DiscoverPropertiesFunction(BaseFunction):
                     
                     if search_results:
                         # Get entity properties from QLever to check which have values
-                        import yaml
-                        import os
-                        config_path = os.path.join(os.path.dirname(__file__), "../../config/default.yaml")
-                        with open(config_path, 'r') as f:
-                            config = yaml.safe_load(f)
-                        
-                        endpoints = config.get('endpoints', {})
-                        endpoint_url = endpoints.get(kg)
+                        endpoint_url = endpoint_for(kg)
                         
                         entity_properties = []
                         if endpoint_url:
@@ -92,7 +85,7 @@ class DiscoverPropertiesFunction(BaseFunction):
                             }}
                             LIMIT 100
                             """
-                            async with QLeverClient(endpoint_url) as client:
+                            async with open_client(endpoint_url) as client:
                                 entity_props_result = await client.execute_query(entity_properties_query)
                                 if entity_props_result.success and entity_props_result.results:
                                     entity_properties = [row.get('property', '') for row in entity_props_result.results]
@@ -141,14 +134,7 @@ class DiscoverPropertiesFunction(BaseFunction):
             # For other knowledge graphs, use SPARQL search
             else:
                 # Get endpoint URL from config
-                import yaml
-                import os
-                config_path = os.path.join(os.path.dirname(__file__), "../../config/default.yaml")
-                with open(config_path, 'r') as f:
-                    config = yaml.safe_load(f)
-                
-                endpoints = config.get('endpoints', {})
-                endpoint_url = endpoints.get(kg)
+                endpoint_url = endpoint_for(kg)
                 
                 if not endpoint_url:
                     return FunctionResult(
@@ -192,7 +178,7 @@ class DiscoverPropertiesFunction(BaseFunction):
                 LIMIT {limit}
                 """
                 
-                async with QLeverClient(endpoint_url) as client:
+                async with open_client(endpoint_url) as client:
                     # Get properties of the entity
                     entity_props_result = await client.execute_query(entity_properties_query)
                     
@@ -347,14 +333,7 @@ class SearchPropertyByConceptFunction(BaseFunction):
             # For other knowledge graphs, use SPARQL search
             else:
                 # Get endpoint URL from config
-                import yaml
-                import os
-                config_path = os.path.join(os.path.dirname(__file__), "../../config/default.yaml")
-                with open(config_path, 'r') as f:
-                    config = yaml.safe_load(f)
-                
-                endpoints = config.get('endpoints', {})
-                endpoint_url = endpoints.get(kg)
+                endpoint_url = endpoint_for(kg)
                 
                 if not endpoint_url:
                     return FunctionResult(
@@ -391,7 +370,7 @@ class SearchPropertyByConceptFunction(BaseFunction):
                 LIMIT {limit}
                 """
                 
-                async with QLeverClient(endpoint_url) as client:
+                async with open_client(endpoint_url) as client:
                     result = await client.execute_query(query)
                     
                     if result.success and result.results:
@@ -485,14 +464,7 @@ class GetPropertyDetailsFunction(BaseFunction):
         
         try:
             # Get endpoint URL from config
-            import yaml
-            import os
-            config_path = os.path.join(os.path.dirname(__file__), "../../config/default.yaml")
-            with open(config_path, 'r') as f:
-                config = yaml.safe_load(f)
-            
-            endpoints = config.get('endpoints', {})
-            endpoint_url = endpoints.get(kg)
+            endpoint_url = endpoint_for(kg)
             
             if not endpoint_url:
                 return FunctionResult(
@@ -529,7 +501,7 @@ class GetPropertyDetailsFunction(BaseFunction):
             LIMIT 5
             """
             
-            async with QLeverClient(endpoint_url) as client:
+            async with open_client(endpoint_url) as client:
                 # Get property details
                 details_result = await client.execute_query(query)
                 

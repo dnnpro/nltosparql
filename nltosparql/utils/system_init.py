@@ -1,7 +1,6 @@
 """System initialization utilities."""
 
 from typing import Dict, Any, Optional
-import yaml
 import os
 
 from ..llm.base import BaseLLM
@@ -9,16 +8,7 @@ from ..llm.openai_client import OpenAIClient
 from ..llm.ollama_client import OllamaClient
 from ..functions.factory import create_registry
 from ..agent.orchestrator import AgentOrchestrator
-
-
-def load_config() -> Dict[str, Any]:
-    """Load configuration from YAML file."""
-    config_path = os.path.join(os.path.dirname(__file__), "../../config/default.yaml")
-    try:
-        with open(config_path, 'r') as f:
-            return yaml.safe_load(f)
-    except FileNotFoundError:
-        return {}
+from ..settings import find_ontology, load_config
 
 
 def create_llm_client(
@@ -98,14 +88,7 @@ def _load_ontology_content(ontology_path: str) -> str:
     Returns:
         Content of the ontology file as a string
     """
-    # Get the base ontologies directory (relative to this file's location)
-    base_dir = os.path.join(os.path.dirname(__file__), "../../ontologies")
-    full_path = os.path.join(base_dir, ontology_path)
-    
-    if not os.path.exists(full_path):
-        raise FileNotFoundError(f"Ontology file not found: {full_path}")
-    
-    with open(full_path, 'r', encoding='utf-8') as f:
+    with open(find_ontology(ontology_path), 'r', encoding='utf-8') as f:
         return f.read()
 
 

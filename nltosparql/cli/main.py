@@ -4,12 +4,12 @@ import asyncio
 import os
 from typing import Optional
 import click
-import yaml
 from dotenv import load_dotenv
 
 from ..llm.openai_client import OpenAIClient
 from ..llm.ollama_client import OllamaClient
 from ..sparql.qlever_client import QLeverClient
+from ..settings import load_config
 
 
 # Load environment variables
@@ -24,14 +24,8 @@ def cli():
 
 
 def _load_config() -> dict:
-    """Load configuration from YAML file."""
-    config_path = os.path.join(os.path.dirname(__file__), "../../config/default.yaml")
-    try:
-        with open(config_path, 'r') as f:
-            return yaml.safe_load(f)
-    except FileNotFoundError:
-        click.echo(f"Warning: Config file not found at {config_path}", err=True)
-        return {}
+    """Load the configuration (see nltosparql/settings.py)."""
+    return load_config()
 
 
 @cli.command()
@@ -127,7 +121,7 @@ async def run_query_generation(question: str, llm_client, qlever_client, verbose
     
     try:
         # Import here to avoid circular imports
-        from src.utils.system_init import create_agent
+        from nltosparql.utils.system_init import create_agent
         
         # Create agent with knowledge graph name and ontologies
         agent = create_agent(
@@ -387,8 +381,8 @@ def validate(query: str, endpoint: str, explain: bool, format_query: bool):
         return
     
     async def run_validation():
-        from src.sparql.validator import QueryValidator
-        from src.sparql.qlever_client import QLeverClient
+        from nltosparql.sparql.validator import QueryValidator
+        from nltosparql.sparql.qlever_client import QLeverClient
         
         # Format query if requested
         if format_query:

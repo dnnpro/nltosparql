@@ -4,7 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["src*"]
+include = ["nltosparql*"]
+
+[tool.setuptools.package-data]
+nltosparql = ["default.yaml", "web/static/*"]
 
 [project]
 name = "nltosparql"
@@ -35,8 +38,8 @@ dev = [
 ]
 
 [project.scripts]
-nltosparql = "src.cli.main:main"
-nltosparql-web = "src.web.app:main"
+nltosparql = "nltosparql.cli.main:main"
+nltosparql-web = "nltosparql.web.app:main"
 
 [tool.black]
 line-length = 88

@@ -27,7 +27,8 @@ class AgentOrchestrator:
         max_feedback_loops: int = 2,
         verbose: bool = False,
         ontology_content: Optional[str] = None,
-        event_callback: Optional[Any] = None
+        event_callback: Optional[Any] = None,
+        instructions: Optional[str] = None,
     ):
         self.llm = llm
         self.function_registry = function_registry
@@ -37,6 +38,8 @@ class AgentOrchestrator:
         self.verbose = verbose
         self.ontology_content = ontology_content
         self.event_callback = event_callback
+        # Extra prompt section from the host application (query dialect, conventions).
+        self.instructions = instructions
         
         self.conversation_history: List[LLMMessage] = []
         self.function_results: List[Dict[str, Any]] = []
@@ -58,16 +61,6 @@ class AgentOrchestrator:
     
     def _create_system_prompt(self, question: str, kg_name: str) -> str:
         """Create the system prompt for the LLM."""
-        # Get available knowledge graphs from config
-        import yaml
-        import os
-        config_path = os.path.join(os.path.dirname(__file__), "../../config/default.yaml")
-        with open(config_path, 'r') as f:
-            config = yaml.safe_load(f)
-        
-        endpoints = config.get('endpoints', {})
-        kg_list = ", ".join(endpoints.keys())
-        
         # Format functions for prompt
         functions_prompt = self._format_functions_for_prompt()
         
@@ -88,6 +81,9 @@ When generating queries, please respect the ontology definitions, including clas
 If the ontology provides enough information to formulate the correct SPARQL query you can immediately try using the execute_query function.
 """
             prompt_parts.append(ontology_section.strip())
+
+        if self.instructions:
+            prompt_parts.append(self.instructions.strip())
         
         # Add functions and instructions
         instructions = f"""
@@ -407,7 +403,7 @@ Question: {question}
                 'iterations': self.iteration_count,
                 'function_calls': self.function_results,
                 'conversation_history': [
-                    msg.dict() for msg in self.conversation_history
+                    msg.model_dump() for msg in self.conversation_history
                 ]
             }
         else:
@@ -427,7 +423,7 @@ Question: {question}
                 'iterations': self.iteration_count,
                 'function_calls': self.function_results,
                 'conversation_history': [
-                    msg.dict() for msg in self.conversation_history
+                    msg.model_dump() for msg in self.conversation_history
                 ]
             }
         else:
@@ -519,7 +515,7 @@ Question: {question}
             'iterations': self.iteration_count,
             'function_calls': self.function_results,
             'conversation_history': [
-                msg.dict() for msg in self.conversation_history
+                msg.model_dump() for msg in self.conversation_history
             ]
         }
         
