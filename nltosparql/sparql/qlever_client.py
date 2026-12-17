@@ -79,6 +79,7 @@ class QLeverClient:
             async with session.post(
                 self.endpoint_url,
                 data=params,
+                headers={"Accept": "application/sparql-results+json"},
                 timeout=aiohttp.ClientTimeout(total=timeout or self.timeout + 10),
             ) as response:
                 if response.status == 200:
@@ -115,7 +116,13 @@ class QLeverClient:
             Parsed SPARQLResult
         """
         try:
-            # QLever returns results in a specific format
+            # ASK: {"head": {}, "boolean": true}
+            if "boolean" in data:
+                value = "true" if data["boolean"] else "false"
+                return SPARQLResult(success=True, results=[{"boolean": value}],
+                                    columns=["boolean"],
+                                    execution_time=data.get("execution_time"))
+            # SELECT: standard SPARQL JSON results
             if "results" in data and "bindings" in data["results"]:
                 bindings = data["results"]["bindings"]
                 
@@ -132,7 +139,8 @@ class QLeverClient:
                     results.append(row)
                 
                 # Extract column names
-                columns = list(bindings[0].keys()) if bindings else []
+                columns = list((data.get("head") or {}).get("vars") or []) or (
+                    list(bindings[0].keys()) if bindings else [])
                 
                 return SPARQLResult(
                     success=True,

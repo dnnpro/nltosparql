@@ -1,23 +1,50 @@
-"""Agent orchestrator for NL-to-SPARQL conversion using function calling."""
+"""Agent orchestrator for NL-to-SPARQL conversion using native tool calling.
+
+The loop: the model sees the question, the schema context and the functions; each turn it
+calls functions (several at once if it likes) and reads their results. It ends by calling
+`answer` with its query, or `cancel`. Rules the loop enforces instead of hoping for them:
+
+- `answer` is only accepted for a query that runs: one tested with execute_query, or
+  tested by the loop itself. A query with no rows is sent back once for confirmation.
+- On the last turn (and after repeated turns without a function call) the model may only
+  call `answer` or `cancel`, and must call one.
+- Function results are truncated before they enter the conversation.
+"""
+
+from __future__ import annotations
 
 import json
-from typing import Dict, List, Optional, Any
 from datetime import datetime
+from typing import Any, Dict, List, Optional, Union
 
-from ..llm.base import BaseLLM, LLMMessage, LLMResponse
-from ..functions.registry import FunctionRegistry
 from ..functions.base import FunctionResult
+from ..functions.registry import FunctionRegistry
+from ..llm.base import BaseLLM, FunctionCall, LLMMessage, LLMResponse
+from ..settings import load_config
+
+FINISH_FUNCTIONS = ("answer", "cancel")
+
+RULES = """How to work:
+1. Explore only what the schema does not already tell you: the IRI of a named thing, the
+   exact literal values a property uses (for FILTERs), how an entity is described. Keep
+   result limits low (5-10).
+2. If a function fails or finds nothing, change the arguments or use another function;
+   do not repeat the same call.
+3. Test your query with execute_query, then call answer with exactly that query,
+   including every PREFIX it uses.
+4. You have {turns} turns. On the last one you can only call answer or cancel."""
+
+CONTINUE = ("Continue by calling a function. When your tested query is ready, call answer "
+            "with it.")
+
+
+def _normalize(sparql: str) -> str:
+    return " ".join(str(sparql).split())
 
 
 class AgentOrchestrator:
     """Orchestrates the NL-to-SPARQL conversion process using LLM with function calling."""
-    
-    # Keywords that indicate the LLM is trying to conclude
-    CONCLUDING_KEYWORDS = [
-        'final query', 'answer is', 'here is the sparql', 'i conclude', 
-        'i cannot', 'the answer', 'sparql query', 'query is'
-    ]
-    
+
     def __init__(
         self,
         llm: BaseLLM,
@@ -32,7 +59,8 @@ class AgentOrchestrator:
     ):
         self.llm = llm
         self.function_registry = function_registry
-        self.max_iterations = max_iterations
+        self.max_iterations = max(1, int(max_iterations))
+        # Kept for compatibility; the loop's own rules replace the old feedback prompts.
         self.enable_feedback = enable_feedback
         self.max_feedback_loops = max_feedback_loops
         self.verbose = verbose
@@ -40,507 +68,277 @@ class AgentOrchestrator:
         self.event_callback = event_callback
         # Extra prompt section from the host application (query dialect, conventions).
         self.instructions = instructions
-        
+
+        functions_cfg = load_config().get("functions") or {}
+        self.max_result_chars = int(functions_cfg.get("max_result_chars", 8000))
+        self.max_text_turns = 2
+
+        self._reset()
+
+    def _reset(self) -> None:
         self.conversation_history: List[LLMMessage] = []
         self.function_results: List[Dict[str, Any]] = []
         self.iteration_count = 0
-        self.feedback_loops = 0
-        self._continue_prompt_count = 0
-        self._max_continue_prompts = 3
-        
-    def _log(self, message: str):
-        """Log message if verbose mode is enabled."""
+        self.usage: Dict[str, Any] = {"llm_calls": 0, "prompt_tokens": 0,
+                                      "completion_tokens": 0, "cost": 0.0}
+        self._tested: Dict[str, int] = {}  # normalized query -> row count
+        self._empty_confirmations: set = set()
+        self._text_turns = 0
+
+    # -- helpers -----------------------------------------------------------------------
+
+    def _log(self, message: str) -> None:
         if self.verbose:
-            timestamp = datetime.now().strftime("%H:%M:%S")
-            print(f"[{timestamp}] {message}")
-    
-    async def _emit(self, event_type: str, data: Dict[str, Any]):
-        """Emit an event to the callback if registered."""
+            print(f"[{datetime.now().strftime('%H:%M:%S')}] {message}")
+
+    async def _emit(self, event_type: str, data: Dict[str, Any]) -> None:
         if self.event_callback is not None:
             await self.event_callback(event_type, data)
-    
+
     def _create_system_prompt(self, question: str, kg_name: str) -> str:
-        """Create the system prompt for the LLM."""
-        # Format functions for prompt
-        functions_prompt = self._format_functions_for_prompt()
-        
-        # Build prompt with optional ontology content
-        prompt_parts = []
-        
-        # Base prompt
-        prompt_parts.append(f"Generate a SPARQL query to answer the question, using the functions available to understand the Knowledge Graph as much as needed to formulate a correct query.")
-        
-        # Add ontology information if available
+        parts = [
+            "You write one SPARQL query that answers the user's question over a knowledge "
+            "graph. Use the functions to learn what you need about the graph."
+        ]
         if self.ontology_content:
-            ontology_section = f"""
-IMPORTANT: The following ontology defines the schema and concepts for this knowledge graph:
-
-{self.ontology_content}
-
-When generating queries, please respect the ontology definitions, including class hierarchies, property domains/ranges, and relationships defined in the ontology.
-If the ontology provides enough information to formulate the correct SPARQL query you can immediately try using the execute_query function.
-"""
-            prompt_parts.append(ontology_section.strip())
-
+            parts.append(
+                "Schema of the knowledge graph:\n\n" + self.ontology_content.strip() + "\n\n"
+                "Respect it: classes, property domains and ranges, and the value formats it "
+                "shows. If it already tells you how to write the query, test the query right "
+                "away."
+            )
         if self.instructions:
-            prompt_parts.append(self.instructions.strip())
-        
-        # Add functions and instructions
-        instructions = f"""
-When you call a function only include the body of the function in the output, no reasoning or other text.
+            parts.append(self.instructions.strip())
+        parts.append(RULES.format(turns=self.max_iterations))
+        return "\n\n".join(parts)
 
-Available functions:
-{functions_prompt}
+    def _tools(self, only: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+        defs = self.function_registry.get_function_definitions()
+        if only is not None:
+            defs = [d for d in defs if d["name"] in only]
+        return [{"type": "function", "function": d} for d in defs]
 
-How to get to a proper query:
-1. Use functions as needed, refining the usage as you learn the structure of the knowledge.
-2. You have a limited number of iterations you can perform, so do not call unnecessary functions, if you think you have the answer.
-2a. Use low limits for search, discover and list functions unless really needed. Less than 5 can be sufficient to understand how the triples are stored and save context space.
-3. If a function returns an error or zero results, DO NOT run the same function with the same parameters again, try different parameters or another function.
-4. YOU MUST TRY THE QUERY before answering by using the function execute_query!
-5. If the execute_query function provides an expected result, use the answer function with the EXACT same query you just tested, do no change it! Remember to include EVERY needed PREFIXes.
+    def _finish_names(self) -> List[str]:
+        available = set(self.function_registry.list_functions())
+        return [name for name in FINISH_FUNCTIONS if name in available]
 
-Question: {question}
+    def _format_result(self, name: str, result: FunctionResult) -> str:
+        if not result.success:
+            return f"Error: {result.error}"
+        text = json.dumps(result.result, ensure_ascii=False, default=str)
+        if len(text) > self.max_result_chars:
+            text = text[: self.max_result_chars] + " ... [truncated]"
+        return text
 
-"""
-        prompt_parts.append(instructions.strip())
-        
-        return "\n\n".join(prompt_parts)
-    
-    def _format_functions_for_prompt(self) -> str:
-        """Format function definitions for the prompt."""
-        functions = self.function_registry.get_function_definitions()
-        formatted = []
-        
-        for func in functions:
-            name = func.get('name', '')
-            description = func.get('description', '')
-            params = func.get('parameters', {}).get('properties', {})
-            required = func.get('parameters', {}).get('required', [])
-            
-            param_lines = []
-            for param_name, param_schema in params.items():
-                param_type = param_schema.get('type', 'any')
-                param_desc = param_schema.get('description', '')
-                required_marker = " (required)" if param_name in required else ""
-                param_lines.append(f"    - {param_name}: {param_type}{required_marker} - {param_desc}")
-            
-            param_str = "\n" + "\n".join(param_lines) if param_lines else ""
-            formatted.append(f"{name}: {description}{param_str}")
-        
-        return "\n\n".join(formatted)
-    
-    def _format_function_result_for_message(self, function_name: str, result: FunctionResult) -> str:
-        """Format function result for inclusion in conversation history."""
-        if result.success:
-            result_str = json.dumps(result.result, indent=2)
-            return f"Function {function_name} succeeded:\n{result_str}"
-        else:
-            return f"Function {function_name} failed: {result.error}"
-    
-    async def process_question(
-        self,
-        question: str,
-        kg_name: str = "wikidata"
-    ) -> Dict[str, Any]:
+    def _add_usage(self, response: LLMResponse) -> None:
+        self.usage["llm_calls"] += 1
+        for key in ("prompt_tokens", "completion_tokens"):
+            self.usage[key] += int(response.usage.get(key) or 0)
+        self.usage["cost"] += float(response.usage.get("cost") or 0.0)
+
+    async def _call_llm(self, forced: bool) -> Optional[LLMResponse]:
+        finish = self._finish_names()
+        tool_choice: Union[str, Dict[str, Any]] = "auto"
+        tools = self._tools()
+        if forced and finish:
+            tools = self._tools(finish)
+            tool_choice = ("required" if len(finish) > 1
+                           else {"type": "function", "function": {"name": finish[0]}})
+        try:
+            response = await self.llm.generate_with_tools(
+                messages=self.conversation_history, tools=tools, tool_choice=tool_choice
+            )
+        except Exception as e:  # provider errors end the run with status 'error'
+            self._log(f"Error getting LLM response: {e}")
+            self._llm_error = str(e)
+            return None
+        self._add_usage(response)
+        return response
+
+    async def _check_answer(self, sparql: str, last: bool) -> Optional[str]:
+        """None if the submitted query may be accepted, else what to tell the model. On the
+        last turn a query that runs is accepted even with no rows."""
+        if "execute_query" not in self.function_registry.list_functions():
+            return None
+        key = _normalize(sparql)
+        if key not in self._tested:
+            result = await self.function_registry.execute_function(
+                "execute_query", {"sparql": sparql}
+            )
+            if not result.success:
+                return (f"The submitted query fails: {result.error}. Fix it, test it with "
+                        "execute_query, then call answer again.")
+            self._tested[key] = int((result.result or {}).get("count", 0))
+        if self._tested[key] == 0 and key not in self._empty_confirmations and not last:
+            self._empty_confirmations.add(key)
+            return ("The submitted query returns no rows. If that is really the answer, call "
+                    "answer again with the same query; otherwise fix the query first.")
+        return None
+
+    def _record(self, name: str, arguments: Dict[str, Any], result: FunctionResult) -> None:
+        self.function_results.append({
+            "iteration": self.iteration_count,
+            "function": name,
+            "arguments": arguments,
+            "result": result.result if result.success else None,
+            "error": result.error if not result.success else None,
+            "success": result.success,
+        })
+        if name == "execute_query" and result.success:
+            count = int((result.result or {}).get("count", 0))
+            self._tested[_normalize(arguments.get("sparql", ""))] = count
+
+    # -- main loop ---------------------------------------------------------------------
+
+    async def process_question(self, question: str, kg_name: str = "wikidata") -> Dict[str, Any]:
         """Process a natural language question and generate SPARQL query."""
-        self._log(f"Starting processing of question: {question}")
-        self._log(f"Target knowledge graph: {kg_name}")
-        
-        # Reset state
-        self.conversation_history = []
-        self.function_results = []
-        self.iteration_count = 0
-        self.feedback_loops = 0
-        self._continue_prompt_count = 0
-        
-        # Create system prompt
-        system_prompt = self._create_system_prompt(question, kg_name)
-        self.conversation_history.append(
-            LLMMessage(role="system", content=system_prompt)
-        )
-        
-        # Add user question
-        self.conversation_history.append(
-            LLMMessage(role="user", content=question)
-        )
-        
-        # Main loop
+        self._reset()
+        self._llm_error = ""
+        self._log(f"Question: {question} (knowledge graph: {kg_name})")
+        self.conversation_history = [
+            LLMMessage(role="system", content=self._create_system_prompt(question, kg_name)),
+            LLMMessage(role="user", content=question),
+        ]
+
         while self.iteration_count < self.max_iterations:
             self.iteration_count += 1
-            self._log(f"Iteration {self.iteration_count}/{self.max_iterations}")
-            
-            # Get LLM response
-            llm_response = await self._get_llm_response()
-            
-            if not llm_response:
+            last = self.iteration_count == self.max_iterations
+            forced = last or self._text_turns >= self.max_text_turns
+            self._log(f"Turn {self.iteration_count}/{self.max_iterations}"
+                      + (" (must answer)" if forced else ""))
+
+            response = await self._call_llm(forced)
+            if response is None:
                 await self._emit("error", {"message": "LLM failed to respond"})
-                return self._create_error_result("LLM failed to respond")
-            
-            # Check for function calls
-            if llm_response.function_calls:
-                self._log(f"LLM made {len(llm_response.function_calls)} function call(s)")
-                
-                # Add assistant message with function calls to conversation history
-                first_call = llm_response.function_calls[0]
-                assistant_message = LLMMessage(
-                    role="assistant",
-                    content=llm_response.content or "",
-                    function_call=first_call
-                )
-                
-                self.conversation_history.append(assistant_message)
-                
-                # Execute function calls
-                all_successful = True
-                for function_call in llm_response.function_calls:
-                    function_name = function_call.name
-                    arguments = function_call.arguments
-                    
-                    self._log(f"Executing function: {function_name} with args: {arguments}")
-                    await self._emit("function_call", {
-                        "iteration": self.iteration_count,
-                        "function": function_name,
-                        "arguments": arguments
-                    })
-                    
-                    # Execute function
-                    result = await self.function_registry.execute_function(
-                        function_name, arguments
-                    )
-                    
-                    # Record result
-                    self.function_results.append({
-                        'iteration': self.iteration_count,
-                        'function': function_name,
-                        'arguments': arguments,
-                        'result': result.result if result.success else None,
-                        'error': result.error if not result.success else None,
-                        'success': result.success
-                    })
-                    
-                    # ADDED: Simple print of function return value
-                    if result.success:
-                        print(f"\n=== FUNCTION RETURN: {function_name} ===")
-                        print(f"Arguments: {arguments}")
-                        print(f"Return value: {result.result}")
-                        print("=" * 50 + "\n")
-                    else:
-                        print(f"\n=== FUNCTION ERROR: {function_name} ===")
-                        print(f"Arguments: {arguments}")
-                        print(f"Error: {result.error}")
-                        print("=" * 50 + "\n")
-                    
-                    await self._emit("function_result", {
-                        "iteration": self.iteration_count,
-                        "function": function_name,
-                        "success": result.success,
-                        "result": result.result if result.success else None,
-                        "error": result.error if not result.success else None
-                    })
-                    
-                    # Add function result to conversation
-                    result_message = self._format_function_result_for_message(
-                        function_name, result
-                    )
-                    
-                    # Use tool_call_id if available (for OpenAI tools API)
-                    message_name = function_name
-                    if function_call.tool_call_id:
-                        message_name = function_call.tool_call_id
-                    
-                    self.conversation_history.append(
-                        LLMMessage(
-                            role="function",
-                            name=message_name,
-                            content=result_message
-                        )
-                    )
-                    
-                    # Check if this is an answer or cancel function
-                    if function_name == "answer":
-                        self._log("Answer function called - process complete")
-                        await self._emit("complete", {"status": "success"})
-                        return self._process_answer_result(result)
-                    elif function_name == "cancel":
-                        self._log("Cancel function called - process complete")
-                        await self._emit("complete", {"status": "cancelled"})
-                        return self._process_cancel_result(result)
-                    
-                    if not result.success:
-                        all_successful = False
-                        self._log(f"Function {function_name} failed: {result.error}")
-                
-                # If all functions succeeded, continue
-                if all_successful:
-                    continue
-                else:
-                    # Give LLM a chance to recover from function errors
-                    continue
-            
-            # If no function calls, check if we have a text response
-            elif llm_response.content:
-                # Show more of the reasoning in verbose mode
-                if self.verbose:
-                    self._log(f"LLM reasoning (full):\n{llm_response.content}")
-                else:
-                    self._log(f"LLM reasoning: {llm_response.content[:400]}...")
-                
-                await self._emit("reasoning", {
-                    "iteration": self.iteration_count,
-                    "content": llm_response.content
-                })
-                
-                # Add assistant message to history
-                self.conversation_history.append(
-                    LLMMessage(role="assistant", content=llm_response.content)
-                )
-                
-                # Check if the response seems to be concluding WITHOUT validation
-                # We should only prompt for answer if we have validated queries
-                has_validated_query = self._has_validated_query()
-                
-                if llm_response.content and self._is_concluding(llm_response.content):
-                    if has_validated_query:
-                        self._log("LLM appears to be concluding with validated query - prompting for answer function")
-                        self.conversation_history.append(
-                            LLMMessage(
-                                role="user",
-                                content="Please use the answer function to provide the final SPARQL query and answer."
-                            )
-                        )
-                    else:
-                        self._log("LLM appears to be concluding WITHOUT validation - prompting to validate first")
-                        self.conversation_history.append(
-                            LLMMessage(
-                                role="user",
-                                content="You need to validate your SPARQL query with execute_query before concluding. Please test your query first."
-                            )
-                        )
-            
-            # Check for completion conditions
-            # Only break if we have no function calls and the LLM seems to be concluding
-            if llm_response.finish_reason in ["stop", "length"] and not llm_response.function_calls:
-                self._log(f"LLM finished with reason: {llm_response.finish_reason} with no function calls")
-                
-                has_validated_query = self._has_validated_query()
-                
-                if llm_response.content and self._is_concluding(llm_response.content):
-                    if has_validated_query:
-                        self._log("LLM appears to be concluding with validation - prompting for answer")
-                        self.conversation_history.append(
-                            LLMMessage(
-                                role="user",
-                                content="Please use the answer function to provide the final validated SPARQL query and answer."
-                            )
-                        )
-                    else:
-                        self._log("LLM appears to be concluding WITHOUT validation - prompting to validate")
-                        self.conversation_history.append(
-                            LLMMessage(
-                                role="user",
-                                content="You need to validate your SPARQL query with execute_query before concluding. Please test your query first."
-                            )
-                        )
-                    continue
-                else:
-                    # LLM stopped but didn't conclude - prompt it to continue
-                    self._continue_prompt_count += 1
-                    if self._continue_prompt_count >= self._max_continue_prompts:
-                        self._log(f"LLM stopped without concluding {self._continue_prompt_count} times - forcing timeout")
-                        await self._emit("complete", {"status": "timeout"})
-                        return self._create_timeout_result()
-                    
-                    self._log("LLM stopped without concluding - prompting to continue")
-                    self.conversation_history.append(
-                        LLMMessage(
-                            role="user",
-                            content="No function called, if you have the query and tried it with execute_query, proceed with the answer function, otherwise keep using functions to come to a correct query."
-                        )
-                    )
-                    continue
-        
-        # If we reach here, we've exceeded iterations without answer/cancel
+                return self._create_error_result(
+                    f"LLM failed to respond: {self._llm_error}" if self._llm_error
+                    else "LLM failed to respond")
+
+            if not response.function_calls:
+                self._text_turns += 1
+                content = response.content or ""
+                self._log(f"Model text without a function call: {content[:400]}")
+                await self._emit("reasoning", {"iteration": self.iteration_count,
+                                               "content": content})
+                self.conversation_history.append(LLMMessage(role="assistant", content=content))
+                self.conversation_history.append(LLMMessage(role="user", content=CONTINUE))
+                continue
+
+            calls: List[FunctionCall] = []
+            for i, call in enumerate(response.function_calls):
+                if not call.tool_call_id:
+                    call = call.model_copy(update={
+                        "tool_call_id": f"call_{self.iteration_count}_{i}"})
+                calls.append(call)
+            self.conversation_history.append(LLMMessage(
+                role="assistant", content=response.content or "", tool_calls=calls))
+
+            outcome = await self._run_calls(calls, last)
+            if outcome is not None:
+                return outcome
+
         return self._create_timeout_result()
-    
-    def _has_validated_query(self) -> bool:
-        """Check if any execute_query has succeeded in this session."""
-        return any(
-            f['function'] == 'execute_query' and f['success'] 
-            for f in self.function_results
-        )
-    
-    def _is_concluding(self, content: str) -> bool:
-        """Check if the LLM response appears to be concluding."""
-        content_lower = content.lower()
-        return any(keyword in content_lower for keyword in self.CONCLUDING_KEYWORDS)
-    
-    async def _get_llm_response(self) -> Optional[LLMResponse]:
-        """Get response from LLM with function calling."""
-        try:
-            # Get function definitions
-            functions = self.function_registry.get_function_definitions()
-            
-            # Call LLM with function calling
-            response = await self.llm.generate(
-                messages=self.conversation_history,
-                functions=functions,
-                function_call="auto"
-            )
-            
-            return response
-            
-        except Exception as e:
-            self._log(f"Error getting LLM response: {e}")
-            return None
-    
-    def _process_answer_result(self, result: FunctionResult) -> Dict[str, Any]:
-        """Process result from answer function."""
-        if result.success:
-            return {
-                'status': 'success',
-                'result': result.result,
-                'iterations': self.iteration_count,
-                'function_calls': self.function_results,
-                'conversation_history': [
-                    msg.model_dump() for msg in self.conversation_history
-                ]
-            }
-        else:
-            return {
-                'status': 'error',
-                'error': f"Answer function failed: {result.error}",
-                'iterations': self.iteration_count,
-                'function_calls': self.function_results
-            }
-    
-    def _process_cancel_result(self, result: FunctionResult) -> Dict[str, Any]:
-        """Process result from cancel function."""
-        if result.success:
-            return {
-                'status': 'cancelled',
-                'result': result.result,
-                'iterations': self.iteration_count,
-                'function_calls': self.function_results,
-                'conversation_history': [
-                    msg.model_dump() for msg in self.conversation_history
-                ]
-            }
-        else:
-            return {
-                'status': 'error',
-                'error': f"Cancel function failed: {result.error}",
-                'iterations': self.iteration_count,
-                'function_calls': self.function_results
-            }
-    
-    def _create_error_result(self, error: str) -> Dict[str, Any]:
-        """Create error result."""
+
+    async def _run_calls(self, calls: List[FunctionCall], last: bool) -> Optional[Dict[str, Any]]:
+        """Run one turn's calls; return the final result if the run ends."""
+        final: Optional[Dict[str, Any]] = None
+        for call in calls:
+            name, arguments = call.name, dict(call.arguments or {})
+            if final is not None:  # the run ended earlier in this turn: answer the call anyway
+                self._reply(call, "Skipped: the run has ended.")
+                continue
+            self._log(f"Call {name}({json.dumps(arguments, ensure_ascii=False)[:300]})")
+            await self._emit("function_call", {"iteration": self.iteration_count,
+                                               "function": name, "arguments": arguments})
+
+            problem = (await self._check_answer(arguments.get("sparql", ""), last)
+                       if name == "answer" else None)
+            if problem and last:  # no turn left to fix it
+                result = FunctionResult(success=False, error=problem)
+                self._record(name, arguments, result)
+                self._reply(call, f"Error: {problem}")
+                final = self._create_timeout_result(submitted=arguments.get("sparql"))
+                continue
+            if problem:
+                result = FunctionResult(success=False, error=problem)
+            else:
+                result = await self.function_registry.execute_function(name, arguments)
+
+            self._record(name, arguments, result)
+            self._log(f"  -> {'ok' if result.success else 'error'}: "
+                      f"{self._format_result(name, result)[:300]}")
+            await self._emit("function_result", {
+                "iteration": self.iteration_count, "function": name,
+                "success": result.success,
+                "result": result.result if result.success else None,
+                "error": result.error if not result.success else None,
+            })
+            self._reply(call, self._format_result(name, result))
+
+            if name == "answer" and result.success:
+                await self._emit("complete", {"status": "success"})
+                final = self._process_answer_result(result, arguments.get("sparql", ""))
+            elif name == "cancel" and result.success:
+                await self._emit("complete", {"status": "cancelled"})
+                final = self._process_cancel_result(result)
+        return final
+
+    def _reply(self, call: FunctionCall, content: str) -> None:
+        self.conversation_history.append(LLMMessage(
+            role="tool", name=call.name, tool_call_id=call.tool_call_id, content=content))
+
+    # -- results -----------------------------------------------------------------------
+
+    def _base(self) -> Dict[str, Any]:
         return {
-            'status': 'error',
-            'error': error,
-            'iterations': self.iteration_count,
-            'function_calls': self.function_results
+            "iterations": self.iteration_count,
+            "function_calls": self.function_results,
+            "usage": dict(self.usage),
+            "conversation_history": [m.model_dump() for m in self.conversation_history],
         }
-    
-    def _create_timeout_result(self) -> Dict[str, Any]:
-        """Create timeout result with best possible attempt."""
-        # Analyze conversation history to find the best attempt
-        best_attempt = None
-        best_sparql = None
-        best_answer = None
-        
-        # Look for answer function calls in the results
-        for func_call in self.function_results:
-            if func_call['function'] == 'answer' and func_call['success']:
-                best_attempt = func_call['result']
-                if best_attempt:
-                    best_sparql = best_attempt.get('sparql')
-                    best_answer = best_attempt.get('answer')
-                break
-        
-        # If no answer function was called, look for SPARQL queries in conversation
-        if not best_attempt:
-            for msg in self.conversation_history:
-                if msg.role == 'assistant' and msg.content:
-                    # Try to extract SPARQL query from assistant messages
-                    content = msg.content
-                    # Look for SPARQL patterns
-                    import re
-                    sparql_patterns = [
-                        r'SELECT.*WHERE.*\{.*\}',
-                        r'PREFIX.*SELECT',
-                        r'CONSTRUCT.*WHERE.*\{.*\}',
-                        r'ASK.*WHERE.*\{.*\}'
-                    ]
-                    
-                    for pattern in sparql_patterns:
-                        match = re.search(pattern, content, re.DOTALL | re.IGNORECASE)
-                        if match:
-                            best_sparql = match.group(0).strip()
-                            # Try to extract answer from surrounding text
-                            lines = content.split('\n')
-                            for i, line in enumerate(lines):
-                                if 'answer' in line.lower() or 'is' in line.lower():
-                                    if i + 1 < len(lines):
-                                        best_answer = lines[i + 1].strip()
-                                    break
-                            break
-        
-        # Also check for any execute_query calls that might have results
-        if not best_attempt:
-            for func_call in self.function_results:
-                if func_call['function'] == 'execute_query' and func_call['success']:
-                    result_data = func_call.get('result', {})
-                    if result_data.get('results'):
-                        best_attempt = {
-                            'sparql': func_call.get('arguments', {}).get('query', 'Unknown query'),
-                            'results': result_data.get('results', []),
-                            'count': result_data.get('count', 0)
-                        }
-                        best_sparql = best_attempt['sparql']
-                        # Try to extract an answer from results
-                        if result_data.get('results'):
-                            first_result = result_data['results'][0]
-                            # Look for any value that might be an answer
-                            for key, value in first_result.items():
-                                if key not in ['?subject', '?predicate', '?object'] and value:
-                                    best_answer = str(value)
-                                    break
-                        break
-        
-        timeout_result = {
-            'status': 'timeout',
-            'error': f"Exceeded maximum iterations ({self.max_iterations})",
-            'iterations': self.iteration_count,
-            'function_calls': self.function_results,
-            'conversation_history': [
-                msg.model_dump() for msg in self.conversation_history
-            ]
-        }
-        
-        # Add best attempt if found
-        if best_attempt:
-            timeout_result['best_attempt'] = best_attempt
-            if best_sparql:
-                timeout_result['best_sparql'] = best_sparql
-            if best_answer:
-                timeout_result['best_answer'] = best_answer
-        
-        return timeout_result
-    
+
+    def _process_answer_result(self, result: FunctionResult, sparql: str) -> Dict[str, Any]:
+        data = dict(result.result or {})
+        data["row_count"] = self._tested.get(_normalize(sparql))
+        return {"status": "success", "result": data, **self._base()}
+
+    def _process_cancel_result(self, result: FunctionResult) -> Dict[str, Any]:
+        return {"status": "cancelled", "result": result.result, **self._base()}
+
+    def _create_error_result(self, error: str) -> Dict[str, Any]:
+        return {"status": "error", "error": error, **self._base()}
+
+    def _create_timeout_result(self, submitted: Optional[str] = None) -> Dict[str, Any]:
+        """No accepted answer: report the best query seen (one that returned rows, else
+        the last one that ran, else the submitted one)."""
+        out = {"status": "timeout",
+               "error": f"No accepted answer within {self.max_iterations} turns",
+               **self._base()}
+        runs = [f for f in self.function_results
+                if f["function"] == "execute_query" and f["success"]]
+        best = next((f for f in reversed(runs) if (f["result"] or {}).get("count")), None)
+        best = best or (runs[-1] if runs else None)
+        if best is not None:
+            sparql = best["arguments"].get("sparql", "")
+            out["best_sparql"] = sparql
+            out["best_attempt"] = {"sparql": sparql,
+                                   "count": (best["result"] or {}).get("count", 0)}
+        elif submitted:
+            out["best_sparql"] = submitted
+            out["best_attempt"] = {"sparql": submitted, "count": None}
+        return out
+
     def get_execution_summary(self) -> Dict[str, Any]:
         """Get summary of execution."""
-        successful_calls = [f for f in self.function_results if f['success']]
-        failed_calls = [f for f in self.function_results if not f['success']]
-        
+        ok = [f for f in self.function_results if f["success"]]
+        names = {f["function"] for f in self.function_results}
         return {
-            'total_iterations': self.iteration_count,
-            'total_function_calls': len(self.function_results),
-            'successful_function_calls': len(successful_calls),
-            'failed_function_calls': len(failed_calls),
-            'function_call_breakdown': {
-                func_name: len([f for f in self.function_results if f['function'] == func_name])
-                for func_name in set(f['function'] for f in self.function_results)
-            }
+            "total_iterations": self.iteration_count,
+            "total_function_calls": len(self.function_results),
+            "successful_function_calls": len(ok),
+            "failed_function_calls": len(self.function_results) - len(ok),
+            "function_call_breakdown": {
+                n: sum(1 for f in self.function_results if f["function"] == n) for n in names
+            },
+            "usage": dict(self.usage),
         }

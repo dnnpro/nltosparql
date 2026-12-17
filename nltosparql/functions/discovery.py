@@ -7,6 +7,8 @@ from ..sparql.backend import endpoint_for, open_client
 
 class DiscoverPropertiesFunction(BaseFunction):
     """Discover properties related to a concept for an entity."""
+
+    builds_sparql = True
     
     def __init__(self):
         super().__init__(
@@ -173,7 +175,6 @@ class DiscoverPropertiesFunction(BaseFunction):
                     FILTER(CONTAINS(LCASE(?description), LCASE("{concept}")))
                   }}
                   OPTIONAL {{ ?property rdfs:comment ?description . }}
-                  FILTER(LANG(?label) = "en" || LANG(?label) = "" || LANG(?description) = "en" || LANG(?description) = "")
                 }}
                 LIMIT {limit}
                 """
@@ -363,7 +364,6 @@ class SearchPropertyByConceptFunction(BaseFunction):
                   }}
                   OPTIONAL {{ ?property rdfs:comment ?description . }}
                   OPTIONAL {{ ?s ?property ?o . BIND(1 as ?usage) }}
-                  FILTER(LANG(?label) = "en" || LANG(?label) = "" || LANG(?description) = "en" || LANG(?description) = "")
                 }}
                 GROUP BY ?property ?label ?description
                 ORDER BY DESC(?usage_count)
@@ -486,8 +486,8 @@ class GetPropertyDetailsFunction(BaseFunction):
               OPTIONAL {{ <{property_uri}> rdfs:range ?range . }}
               OPTIONAL {{ <{property_uri}> rdf:type ?type . }}
               OPTIONAL {{ ?s <{property_uri}> ?o . }}
-              FILTER(LANG(?label) = "en" || LANG(?label) = "")
-              FILTER(LANG(?description) = "en" || LANG(?description) = "")
+             
+             
             }}
             GROUP BY ?label ?description ?domain ?range ?type
             LIMIT 1

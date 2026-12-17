@@ -12,7 +12,7 @@ from .exploration import (
     FindRelationshipPathsFunction,
     ExplorePropertyValuesFunction
 )
-from .answer import AnswerFunction
+from .answer import AnswerFunction, CancelFunction
 
 
 class FunctionRegistryFactory:
@@ -40,6 +40,7 @@ class FunctionRegistryFactory:
             'find_relationship_paths': FindRelationshipPathsFunction(),
             'explore_property_values': ExplorePropertyValuesFunction(),
             'answer': AnswerFunction(),
+            'cancel': CancelFunction(),
         }
     
     def _create_generic_functions(self) -> Dict[str, BaseFunction]:

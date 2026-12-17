@@ -84,6 +84,32 @@ nltosparql query --provider ollama --endpoint wikidata --verbose "Your question"
   --ontology ontology_2.ttl
 ```
 
+### Schema Digest
+
+Instead of pasting whole ontology files into the prompt, the agent can get a compact digest of the graph: classes with instance counts, the properties their instances actually use (with target classes, literal formats and, for properties with few distinct values, the values themselves), plus labels, comments and subclass links from the ontology.
+
+```bash
+# Print or save the digest (declared schema read from the endpoint, or from --ontology files)
+nltosparql schema --endpoint test-uni --out uni-schema.txt
+
+# Use it
+nltosparql query --endpoint test-uni --schema uni-schema.txt "Your question"
+# or build it on the fly
+nltosparql query --endpoint test-uni --auto-schema "Your question"
+```
+
+Usage statistics come from a few aggregate queries over the whole graph; use `--no-introspect` for very large graphs.
+
+### How the Agent Works
+
+The model calls the functions through native tool calling, several per turn if it likes, and finishes with `answer` (or `cancel`). The loop enforces a few rules:
+
+- `answer` is accepted only for a query that runs. A query not yet tested is run first, and errors are sent back to the model. A query with no rows must be confirmed by answering again.
+- On the last turn, and after two turns without a function call, only `answer` and `cancel` are offered.
+- `execute_query` runs read queries only (SELECT, ASK, CONSTRUCT, DESCRIBE), and the model sees at most `functions.max_query_rows` rows.
+- IRI arguments are checked (prefixed names are expanded when the prefixes are known), and search text is escaped before it goes into the functions' SPARQL.
+- Token usage, and cost when the provider reports it (OpenRouter), is returned with the result.
+
 ### Available Commands
 
 ```bash
@@ -114,11 +140,12 @@ result = await generate_query(
     ontology_text=schema_text,   # optional schema context
     instructions="...",          # optional extra prompt section (query dialect, conventions)
     extra_functions=[...],       # optional extra tools (BaseFunction)
+    prefixes={"ex": "http://example.org/"},  # optional: prefixed names accepted as IRI arguments
 )
 result["status"], result["result"]["sparql_query"]
 ```
 
-Without `backend`, `kg` must name an endpoint in the configuration.
+Without `backend`, `kg` must name an endpoint in the configuration. `nltosparql.schema.build_schema(kg=..., backend=...)` builds the schema digest for `ontology_text`.
 
 ## Function-Calling System
 

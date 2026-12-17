@@ -19,7 +19,9 @@ class LLMMessage(BaseModel):
     role: str = Field(..., description="Role of the message (system, user, assistant, function)")
     content: Optional[str] = Field(default=None, description="Content of the message")
     name: Optional[str] = Field(default=None, description="Name of the function or tool")
-    function_call: Optional[FunctionCall] = Field(default=None, description="Function call details")
+    function_call: Optional[FunctionCall] = Field(default=None, description="Function call details (legacy, single call)")
+    tool_calls: List[FunctionCall] = Field(default_factory=list, description="Tool calls made by an assistant message")
+    tool_call_id: Optional[str] = Field(default=None, description="For role 'tool': the call this message answers")
 
 
 class LLMResponse(BaseModel):
@@ -28,6 +30,7 @@ class LLMResponse(BaseModel):
     content: Optional[str] = Field(None, description="Text content of the response")
     function_calls: List[FunctionCall] = Field(default_factory=list, description="Function calls in the response")
     finish_reason: str = Field(..., description="Reason why the generation finished")
+    usage: Dict[str, Any] = Field(default_factory=dict, description="Token usage (prompt_tokens, completion_tokens, and cost when the provider reports it)")
 
 
 class BaseLLM(ABC):

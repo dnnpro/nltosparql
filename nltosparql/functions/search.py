@@ -2,17 +2,59 @@
 
 from typing import Dict, List, Optional, Any
 from .base import BaseFunction, FunctionDefinition, FunctionParameter, FunctionResult
+from ..settings import load_config
 from ..sparql.backend import endpoint_for, open_client
+from ..sparql.text import READ_FORMS, query_form
 
 
 class SearchEntityFunction(BaseFunction):
     """Search for entities in a knowledge graph."""
+
+    builds_sparql = True
     
-    def __init__(self):
+    # Predicates searched as labels, besides any predicate whose local name is
+    # name/title/label/prefLabel/altLabel. Hosts may extend `label_predicates`.
+    STANDARD_LABELS = [
+        "http://www.w3.org/2000/01/rdf-schema#label",
+        "http://www.w3.org/2004/02/skos/core#prefLabel",
+        "http://www.w3.org/2004/02/skos/core#altLabel",
+        "http://schema.org/name",
+        "http://xmlns.com/foaf/0.1/name",
+        "http://purl.org/dc/terms/title",
+        "http://purl.org/dc/elements/1.1/title",
+    ]
+    LABEL_LOCAL_NAMES = "[#/](name|title|label|prefLabel|altLabel)$"
+    MAX_LITERAL_CHARS = 120
+
+    def __init__(self, label_predicates: Optional[List[str]] = None):
         super().__init__(
             name="search_entity",
-            description="Search for entities (subjects or objects) in a knowledge graph"
+            description=(
+                "Find entities whose name or label contains the text (case-insensitive). "
+                "Returns IRI, label and type. Use it to get the IRI of a named thing."
+            ),
         )
+        self.label_predicates: List[str] = list(label_predicates or [])
+
+    def search_sparql(self, text: str, limit: int, mode: str) -> str:
+        """The lookup query. `text` is already escaped for a string literal."""
+        if mode == "label":
+            preds = ", ".join(f"<{p}>" for p in self.STANDARD_LABELS + self.label_predicates)
+            match = (f'FILTER(?p IN ({preds}) || '
+                     f'REGEX(STR(?p), "{self.LABEL_LOCAL_NAMES}", "i"))')
+        else:
+            match = f"FILTER(STRLEN(STR(?l)) <= {self.MAX_LITERAL_CHARS})"
+        return f"""SELECT ?entity (SAMPLE(?l) AS ?label) (SAMPLE(?t) AS ?type) (SAMPLE(?p) AS ?prop) WHERE {{
+  {{ SELECT DISTINCT ?entity ?l ?p WHERE {{
+      ?entity ?p ?l .
+      FILTER(isLiteral(?l))
+      {match}
+      FILTER(CONTAINS(LCASE(STR(?l)), LCASE("{text}")))
+  }} LIMIT {int(limit) * 5} }}
+  OPTIONAL {{ ?entity a ?t }}
+}}
+GROUP BY ?entity
+LIMIT {int(limit)}"""
     
     def get_definition(self) -> FunctionDefinition:
         return FunctionDefinition(
@@ -92,93 +134,40 @@ class SearchEntityFunction(BaseFunction):
                             }
                         )
             
-            # For other knowledge graphs, use SPARQL search
-            else:
-                # Get endpoint URL from config
-                endpoint_url = endpoint_for(kg)
-                
-                if not endpoint_url:
-                    return FunctionResult(
-                        success=False,
-                        error=f"Unknown knowledge graph: {kg}"
+            # Other knowledge graphs: match labels first, any short literal as a fallback.
+            endpoint_url = endpoint_for(kg)
+            if not endpoint_url:
+                return FunctionResult(
+                    success=False,
+                    error=f"Unknown knowledge graph: {kg}"
+                )
+            async with open_client(endpoint_url) as client:
+                for mode in ("label", "literal"):
+                    result = await client.execute_query(
+                        self.search_sparql(query, limit, mode)
                     )
-                
-                # Generic search for other knowledge graphs
-                # Search across any property with a literal value matching the query
-                # This makes it work with any ontology regardless of label property names
-                search_query = f"""
-                PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
-                PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
-                PREFIX schema: <http://schema.org/>
-                
-                SELECT DISTINCT ?entity ?label ?description WHERE {{
-                  {{
-                    # Search for entities with standard label properties
-                    ?entity rdfs:label|skos:altLabel|schema:name ?label .
-                    FILTER(CONTAINS(LCASE(STR(?label)), LCASE("{query}")))
-                  }} UNION {{
-                    # Search for entities where any property has a literal value matching the query
-                    ?entity ?prop ?literal .
-                    FILTER(CONTAINS(LCASE(STR(?literal)), LCASE("{query}")))
-                    # Get label from standard properties if available, otherwise use the literal
-                    OPTIONAL {{ ?entity rdfs:label ?std_label . }}
-                    OPTIONAL {{ ?entity skos:altLabel ?std_label . }}
-                    OPTIONAL {{ ?entity schema:name ?std_label . }}
-                    BIND(COALESCE(?std_label, ?literal) AS ?label)
-                  }}
-                  # Get description if available
-                  OPTIONAL {{ ?entity schema:description ?description . }}
-                }}
-                LIMIT {limit}
-                """
-                
-                async with open_client(endpoint_url) as client:
-                    result = await client.execute_query(search_query)
-                    
-                    if result.success and result.results:
-                        # Format results
-                        formatted_results = []
-                        for row in result.results:
-                            entity = row.get('entity', '')
-                            label = row.get('label', '')
-                            description = row.get('description', '')
-                            
-                            # Extract entity ID from URI if possible (for Wikidata-style URIs)
-                            entity_id = ''
-                            if '/entity/' in entity:
-                                entity_id = entity.split('/entity/')[-1]
-                            elif '/prop/direct/' in entity:
-                                entity_id = entity.split('/prop/direct/')[-1]
-                            else:
-                                # Try to get the last part of the URI
-                                parts = entity.rstrip('/').split('/')
-                                if parts:
-                                    entity_id = parts[-1]
-                            
-                            formatted_results.append({
-                                'entity': entity,
-                                'label': label,
-                                'description': description,
-                                'entity_id': entity_id
-                            })
-                        
-                        return FunctionResult(
-                            success=True,
-                            result={
-                                'count': len(formatted_results),
-                                'results': formatted_results
-                            }
-                        )
-                    else:
-                        return FunctionResult(
-                            success=True,
-                            result={
-                                'count': 0,
-                                'results': [],
-                                'message': 'No entities found'
-                            }
-                        )
-                    
+                    if not result.success:
+                        return FunctionResult(success=False, error=result.error)
+                    if result.results:
+                        break
+            rows = result.results or []
+            found = [
+                {
+                    "entity": row.get("entity", ""),
+                    "label": row.get("label", ""),
+                    "type": row.get("type", ""),
+                    "matched_property": row.get("prop", ""),
+                }
+                for row in rows
+            ]
+            out = {"count": len(found), "results": found}
+            if not found:
+                out["message"] = "No entities found"
+            elif mode == "literal":
+                out["message"] = ("No label matched; these entities have a short literal "
+                                  "value containing the text (see matched_property)")
+            return FunctionResult(success=True, result=out)
+
         except Exception as e:
             return FunctionResult(
                 success=False,
@@ -188,6 +177,8 @@ class SearchEntityFunction(BaseFunction):
 
 class SearchPropertyFunction(BaseFunction):
     """Search for properties in a knowledge graph."""
+
+    builds_sparql = True
     
     def __init__(self):
         super().__init__(
@@ -246,21 +237,21 @@ class SearchPropertyFunction(BaseFunction):
                 # Search for properties with standard label properties
                 ?property rdfs:label|skos:altLabel ?label .
                 FILTER(CONTAINS(LCASE(STR(?label)), LCASE("{query}")))
-                FILTER(LANG(?label) = "en" || LANG(?label) = "")
+               
               }} UNION {{
                 # Search for properties where any property has a literal value matching the query
                 ?property ?prop ?literal .
                 FILTER(CONTAINS(LCASE(STR(?literal)), LCASE("{query}")))
                 # Get label from standard properties if available, otherwise use the literal
-                OPTIONAL {{ ?property rdfs:label ?std_label . FILTER(LANG(?std_label) = "en" || LANG(?std_label) = "") }}
-                OPTIONAL {{ ?property skos:altLabel ?std_label . FILTER(LANG(?std_label) = "en" || LANG(?std_label) = "") }}
+                OPTIONAL {{ ?property rdfs:label ?std_label . }}
+                OPTIONAL {{ ?property skos:altLabel ?std_label . }}
                 BIND(COALESCE(?std_label, ?literal) AS ?label)
               }} UNION {{
                 # Search in the property URI itself
                 ?s ?property ?o .
                 FILTER(CONTAINS(LCASE(STR(?property)), LCASE("{query}")))
-                OPTIONAL {{ ?property rdfs:label ?label . FILTER(LANG(?label) = "en" || LANG(?label) = "") }}
-                OPTIONAL {{ ?property skos:altLabel ?label . FILTER(LANG(?label) = "en" || LANG(?label) = "") }}
+                OPTIONAL {{ ?property rdfs:label ?label . }}
+                OPTIONAL {{ ?property skos:altLabel ?label . }}
               }}
               OPTIONAL {{ ?property rdfs:comment ?description . }}
               FILTER(STRSTARTS(STR(?property), "http://www.w3.org/1999/02/22-rdf-syntax-ns#") = false)
@@ -322,6 +313,8 @@ class SearchPropertyFunction(BaseFunction):
 
 class ListTriplesFunction(BaseFunction):
     """List triples from a knowledge graph with constraints."""
+
+    builds_sparql = True
     
     def __init__(self):
         super().__init__(
@@ -451,6 +444,8 @@ class ListTriplesFunction(BaseFunction):
 
 class ExecuteQueryFunction(BaseFunction):
     """Execute a SPARQL query on a knowledge graph."""
+
+    builds_sparql = True
     
     def __init__(self):
         super().__init__(
@@ -499,6 +494,13 @@ class ExecuteQueryFunction(BaseFunction):
                     error=f"Unknown knowledge graph: {kg}"
                 )
             
+            form = query_form(sparql)
+            if form not in READ_FORMS:
+                return FunctionResult(
+                    success=False,
+                    error=f"Only SELECT, ASK, CONSTRUCT or DESCRIBE queries can be run (got {form or 'no query keyword'})"
+                )
+
             # Apply limit if specified
             query = sparql
             if limit and "LIMIT" not in query.upper():
@@ -510,14 +512,18 @@ class ExecuteQueryFunction(BaseFunction):
                 if result.success:
                     rows = result.results or []
                     columns = result.columns or []
+                    max_rows = int((load_config().get('functions') or {}).get('max_query_rows', 20))
+                    out = {
+                        'columns': columns,
+                        'rows': rows[:max_rows],
+                        'count': len(rows),
+                        'execution_time': result.execution_time
+                    }
+                    if len(rows) > max_rows:
+                        out['note'] = f"showing the first {max_rows} of {len(rows)} rows"
                     return FunctionResult(
                         success=True,
-                        result={
-                            'columns': columns,
-                            'rows': rows,
-                            'count': len(rows),
-                            'execution_time': result.execution_time
-                        }
+                        result=out
                     )
                 else:
                     return FunctionResult(

@@ -7,6 +7,8 @@ from ..sparql.backend import endpoint_for, open_client
 
 class GetEntityPropertiesFunction(BaseFunction):
     """Get all properties of an entity with their values."""
+
+    builds_sparql = True
     
     def __init__(self):
         super().__init__(
@@ -270,6 +272,8 @@ class GetEntityPropertiesFunction(BaseFunction):
 
 class FindRelationshipPathsFunction(BaseFunction):
     """Find relationship paths between two entities."""
+
+    builds_sparql = True
     
     def __init__(self):
         super().__init__(
@@ -385,7 +389,7 @@ class FindRelationshipPathsFunction(BaseFunction):
                       <{entity1}> ?property <{entity2}> .
                       OPTIONAL {{
                         ?property rdfs:label ?label .
-                        FILTER(LANG(?label) = "en" || LANG(?label) = "")
+                       
                       }}
                     }}
                     LIMIT 5
@@ -432,11 +436,13 @@ class FindRelationshipPathsFunction(BaseFunction):
 
 class ExplorePropertyValuesFunction(BaseFunction):
     """Explore values of a property across the knowledge graph."""
+
+    builds_sparql = True
     
     def __init__(self):
         super().__init__(
             name="explore_property_values",
-            description="Explore example values and usage patterns of a property"
+            description="The most frequent values of a property, with how many subjects use each (use it to learn the exact literal values, e.g. for FILTERs)"
         )
     
     def get_definition(self) -> FunctionDefinition:
@@ -498,11 +504,11 @@ class ExplorePropertyValuesFunction(BaseFunction):
             query = f"""
             PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
             
-            SELECT ?subject ?value (COUNT(*) as ?usage_count) WHERE {{
+            SELECT ?value (COUNT(?subject) as ?usage_count) WHERE {{
               ?subject <{property_uri}> ?value .
               {value_filter}
             }}
-            GROUP BY ?subject ?value
+            GROUP BY ?value
             ORDER BY DESC(?usage_count)
             LIMIT {limit}
             """
@@ -529,7 +535,6 @@ class ExplorePropertyValuesFunction(BaseFunction):
                 if examples_result.success and examples_result.results:
                     for row in examples_result.results:
                         examples.append({
-                            'subject': row.get('subject', ''),
                             'value': row.get('value', ''),
                             'usage_count': int(row.get('usage_count', '1')) if row.get('usage_count', '1').isdigit() else 1
                         })

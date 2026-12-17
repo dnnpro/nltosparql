@@ -56,6 +56,10 @@ class FunctionResult(BaseModel):
 class BaseFunction(ABC):
     """Abstract base class for functions that can be called by the LLM."""
     
+    # True for functions that paste their arguments into SPARQL: the registry then checks
+    # IRI arguments and escapes search text before calling them (see registry.py).
+    builds_sparql: bool = False
+
     def __init__(self, name: str, description: str):
         self.name = name
         self.description = description

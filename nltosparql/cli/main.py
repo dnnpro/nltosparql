@@ -41,7 +41,12 @@ def _load_config() -> dict:
               help='Enable verbose output')
 @click.option('--ontology', '-o', 'ontologies', multiple=True,
               help='Path to ontology file(s) in Turtle format (relative to /ontologies)')
-def query(question: str, provider: str, endpoint: str, model: Optional[str], verbose: bool, ontologies: tuple):
+@click.option('--schema', 'schema_file', default=None, type=click.Path(exists=True, dir_okay=False),
+              help='Text file with a schema description to use as context (e.g. from `nltosparql schema`)')
+@click.option('--auto-schema', is_flag=True,
+              help='Build a schema digest from the endpoint (and the --ontology files) instead of pasting the ontology files')
+def query(question: str, provider: str, endpoint: str, model: Optional[str], verbose: bool, ontologies: tuple,
+          schema_file: Optional[str], auto_schema: bool):
     """Generate a SPARQL query for a natural language question."""
     config = _load_config()
     
@@ -111,11 +116,15 @@ def query(question: str, provider: str, endpoint: str, model: Optional[str], ver
         verbose=verbose,
         provider=provider,
         endpoint=endpoint,
-        ontologies=ontologies
+        ontologies=ontologies,
+        model=model,
+        schema_file=schema_file,
+        auto_schema=auto_schema,
     ))
 
 
-async def run_query_generation(question: str, llm_client, qlever_client, verbose: bool, provider: str, endpoint: str, ontologies: tuple = ()):
+async def run_query_generation(question: str, llm_client, qlever_client, verbose: bool, provider: str, endpoint: str, ontologies: tuple = (),
+                               model: Optional[str] = None, schema_file: Optional[str] = None, auto_schema: bool = False):
     """Run the query generation process using the agent."""
     click.echo("Generating SPARQL query using agent...")
     
@@ -123,12 +132,29 @@ async def run_query_generation(question: str, llm_client, qlever_client, verbose
         # Import here to avoid circular imports
         from nltosparql.utils.system_init import create_agent
         
+        schema_text, prefixes = None, None
+        if schema_file:
+            with open(schema_file, encoding="utf-8") as f:
+                schema_text = f.read()
+        elif auto_schema:
+            from nltosparql.schema import build_schema
+            from nltosparql.settings import find_ontology
+            digest = await build_schema(
+                kg=endpoint, ontology_files=[str(find_ontology(o)) for o in ontologies],
+                read_tbox_from_graph=True)
+            schema_text, prefixes = digest.text, digest.prefixes
+            if verbose:
+                click.echo(f"Schema digest: {len(schema_text)} characters")
+
         # Create agent with knowledge graph name and ontologies
         agent = create_agent(
             provider=provider,
+            model=model,
             verbose=verbose,
             kg_name=endpoint,
-            ontologies=list(ontologies) if ontologies else None
+            ontologies=None if schema_text else (list(ontologies) if ontologies else None),
+            schema_text=schema_text,
+            prefixes=prefixes,
         )
         
         # Process question
@@ -429,6 +455,29 @@ def validate(query: str, endpoint: str, explain: bool, format_query: bool):
                 click.echo(f"Endpoint validation failed: {error}")
     
     asyncio.run(run_validation())
+
+
+@cli.command()
+@click.option('--endpoint', '-e', default='wikidata', help='Endpoint to describe')
+@click.option('--ontology', '-o', 'ontologies', multiple=True,
+              help='Ontology file(s) to read the declared schema from (default: read it from the endpoint)')
+@click.option('--no-introspect', is_flag=True,
+              help='Do not query usage statistics (for very large graphs)')
+@click.option('--out', 'out_file', default=None, help='Write the digest to this file instead of stdout')
+def schema(endpoint: str, ontologies: tuple, no_introspect: bool, out_file: Optional[str]):
+    """Print a compact schema digest of an endpoint, for use with `query --schema`."""
+    from nltosparql.schema import build_schema
+    from nltosparql.settings import find_ontology
+
+    digest = asyncio.run(build_schema(
+        kg=endpoint, ontology_files=[str(find_ontology(o)) for o in ontologies],
+        introspect=not no_introspect))
+    if out_file:
+        with open(out_file, "w", encoding="utf-8") as f:
+            f.write(digest.text)
+        click.echo(f"Wrote {len(digest.text)} characters to {out_file}")
+    else:
+        click.echo(digest.text, nl=False)
 
 
 def main():
