@@ -36,6 +36,9 @@ RULES = """How to work:
 
 CONTINUE = ("Continue by calling a function. When your tested query is ready, call answer "
             "with it.")
+FINAL_TURN = ("No more exploration: call answer now with your best tested query, the one "
+              "whose results best answer the question.")
+FINAL_TURN_OR_CANCEL = FINAL_TURN[:-1] + ", or cancel if no query worked."
 
 
 def _normalize(sparql: str) -> str:
@@ -141,6 +144,11 @@ class AgentOrchestrator:
         tool_choice: Union[str, Dict[str, Any]] = "auto"
         tools = self._tools()
         if forced and finish:
+            # Once a tested query has returned rows, giving up is not an option.
+            if "answer" in finish and any(n > 0 for n in self._tested.values()):
+                finish = ["answer"]
+            note = FINAL_TURN if finish == ["answer"] else FINAL_TURN_OR_CANCEL
+            self.conversation_history.append(LLMMessage(role="user", content=note))
             tools = self._tools(finish)
             tool_choice = ("required" if len(finish) > 1
                            else {"type": "function", "function": {"name": finish[0]}})

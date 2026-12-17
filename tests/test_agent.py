@@ -57,6 +57,15 @@ def test_last_turn_only_offers_the_finish_tools():
     assert llm.requests[1]["tool_choice"] == "required"
 
 
+def test_last_turn_offers_only_answer_once_a_query_returned_rows():
+    out, llm = run([[call("execute_query", sparql=GOOD)], [call("answer", sparql=GOOD)]],
+                   max_iterations=2)
+    assert out["status"] == "success"
+    assert llm.tool_names(1) == ["answer"]
+    assert llm.requests[1]["tool_choice"] == {"type": "function", "function": {"name": "answer"}}
+    assert "call answer now" in llm.requests[1]["messages"][-1].content
+
+
 def test_text_replies_are_nudged_then_forced():
     out, llm = run(["thinking...", "still thinking", [call("answer", sparql=GOOD)]])
     assert out["status"] == "success"
