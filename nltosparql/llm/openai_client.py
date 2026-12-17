@@ -152,96 +152,88 @@ class OpenAIClient(BaseLLM):
     ) -> LLMResponse:
         """
         Generate a response with tool calls (OpenAI-style).
-        
-        Args:
-            messages: List of messages in the conversation
-            tools: List of available tools
-            tool_choice: Configuration for tool choice
-            
-        Returns:
-            LLMResponse object containing the response
+
+        Assistant messages carry their `tool_calls` (with the ids the model gave them) and
+        tool results answer them by `tool_call_id`, as the API requires.
         """
-        # Convert messages to OpenAI format
-        openai_messages = []
-        for msg in messages:
-            message_dict: Dict[str, Any] = {}
-            
-            # For tool messages, we need to convert role from "function" to "tool"
-            if msg.role == "function":
-                message_dict["role"] = "tool"
-                # Try to extract tool_call_id from name or generate one
-                if msg.name and msg.name.startswith("call_"):
-                    message_dict["tool_call_id"] = msg.name
-                else:
-                    message_dict["tool_call_id"] = f"call_{msg.name}"
-                message_dict["content"] = msg.content or ""
-            else:
-                message_dict["role"] = msg.role
-                if msg.content:
-                    message_dict["content"] = msg.content
-                if msg.name:
-                    message_dict["name"] = msg.name
-            
-            # Handle tool calls from assistant messages
-            if msg.function_call:
-                # Generate a unique tool call ID
-                import uuid
-                tool_call_id = f"call_{uuid.uuid4().hex[:8]}"
-                
-                # Convert function call to tool call for OpenAI
-                message_dict["tool_calls"] = [{
-                    "id": tool_call_id,
-                    "type": "function",
-                    "function": {
-                        "name": msg.function_call.name,
-                        "arguments": json.dumps(msg.function_call.arguments),
-                    }
-                }]
-                
-                # Store the tool call ID in the message name for later reference
-                message_dict["name"] = tool_call_id
-            
-            openai_messages.append(message_dict)
-        
-        # Prepare request parameters
-        params = {
+        params: Dict[str, Any] = {
             "model": self.model,
-            "messages": openai_messages,
+            "messages": [self._to_openai(msg) for msg in messages],
             "temperature": self.temperature,
             "max_tokens": self.max_tokens,
         }
-        
         if tools:
             params["tools"] = tools
         if tool_choice:
             params["tool_choice"] = tool_choice
-        
-        # Make the API call
+        if self._is_openrouter():
+            # Ask OpenRouter to report the cost of each call in `usage`.
+            params["extra_body"] = {"usage": {"include": True}}
+
         response = await self.client.chat.completions.create(**params)
-        
-        # Extract response content and tool calls
         choice = response.choices[0]
         message = choice.message
-        
+
         function_calls = []
-        if message.tool_calls:
-            for tool_call in message.tool_calls:
-                if tool_call.type == "function":
-                    try:
-                        arguments = json.loads(tool_call.function.arguments)
-                    except json.JSONDecodeError:
-                        arguments = {}
-                    
-                    function_calls.append(
-                        FunctionCall(
-                            name=tool_call.function.name,
-                            arguments=arguments,
-                            tool_call_id=tool_call.id  # Store the tool call ID
-                        )
-                    )
-        
+        for tool_call in message.tool_calls or []:
+            if tool_call.type != "function":
+                continue
+            try:
+                arguments = json.loads(tool_call.function.arguments or "{}")
+            except json.JSONDecodeError:
+                arguments = {}
+            if not isinstance(arguments, dict):
+                arguments = {}
+            function_calls.append(
+                FunctionCall(
+                    name=tool_call.function.name,
+                    arguments=arguments,
+                    tool_call_id=tool_call.id,
+                )
+            )
+
         return LLMResponse(
             content=message.content,
             function_calls=function_calls,
             finish_reason=choice.finish_reason or "stop",
+            usage=self._usage(response),
         )
+
+    def _is_openrouter(self) -> bool:
+        return "openrouter.ai" in str(getattr(self.client, "base_url", "") or "")
+
+    @staticmethod
+    def _usage(response: Any) -> Dict[str, Any]:
+        usage = getattr(response, "usage", None)
+        if usage is None:
+            return {}
+        data = usage.model_dump() if hasattr(usage, "model_dump") else dict(usage)
+        out = {
+            "prompt_tokens": data.get("prompt_tokens") or 0,
+            "completion_tokens": data.get("completion_tokens") or 0,
+        }
+        if data.get("cost") is not None:
+            out["cost"] = data["cost"]
+        return out
+
+    @staticmethod
+    def _to_openai(msg: LLMMessage) -> Dict[str, Any]:
+        """One message in the chat-completions format."""
+        if msg.role in ("tool", "function"):
+            return {
+                "role": "tool",
+                "tool_call_id": msg.tool_call_id or msg.name or "call_0",
+                "content": msg.content or "",
+            }
+        out: Dict[str, Any] = {"role": msg.role, "content": msg.content or ""}
+        calls = list(msg.tool_calls) or ([msg.function_call] if msg.function_call else [])
+        if calls:
+            out["tool_calls"] = [
+                {
+                    "id": call.tool_call_id or f"call_{i}",
+                    "type": "function",
+                    "function": {"name": call.name, "arguments": json.dumps(call.arguments)},
+                }
+                for i, call in enumerate(calls)
+            ]
+        return out

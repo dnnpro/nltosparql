@@ -10,7 +10,7 @@ class AnswerFunction(BaseFunction):
     def __init__(self):
         super().__init__(
             name="answer",
-            description="Provide the final SPARQL query and answer to the question"
+            description="Submit the final SPARQL query (the exact query you tested) and, optionally, a short answer"
         )
     
     def get_definition(self) -> FunctionDefinition:
@@ -27,8 +27,8 @@ class AnswerFunction(BaseFunction):
                 FunctionParameter(
                     name="answer",
                     type="string",
-                    description="Human-readable answer to the question",
-                    required=True
+                    description="Short human-readable answer, if the results give one",
+                    required=False
                 ),
                 FunctionParameter(
                     name="explanation",
@@ -45,10 +45,10 @@ class AnswerFunction(BaseFunction):
         answer = kwargs.get("answer")
         explanation = kwargs.get("explanation", "")
         
-        if not sparql or not answer:
+        if not sparql:
             return FunctionResult(
                 success=False,
-                error="Missing required parameters: sparql and answer"
+                error="Missing required parameter: sparql"
             )
         
         return FunctionResult(
@@ -56,7 +56,7 @@ class AnswerFunction(BaseFunction):
             result={
                 'knowledge_graph': kg,
                 'sparql_query': sparql,
-                'answer': answer,
+                'answer': answer or "",
                 'explanation': explanation,
                 'status': 'completed'
             }

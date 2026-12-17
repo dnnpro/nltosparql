@@ -101,7 +101,9 @@ def create_agent(
     verbose: bool = False,
     kg_name: str = "wikidata",
     ontologies: Optional[list] = None,
-    event_callback=None
+    event_callback=None,
+    schema_text: Optional[str] = None,
+    prefixes: Optional[Dict[str, str]] = None,
 ) -> AgentOrchestrator:
     """
     Create agent orchestrator with LLM and function registry.
@@ -138,12 +140,14 @@ def create_agent(
     # Create LLM client
     llm = create_llm_client(provider=provider, model=model, config=config)
     
-    # Create function registry for the specific knowledge graph
-    function_registry = create_function_registry(kg_name)
+    # A fresh registry: prefixes are per run
+    from ..api import build_registry
+    function_registry = build_registry(kg_name)
+    function_registry.prefixes.update(prefixes or {})
     
     # Load ontology content if provided
-    ontology_content = None
-    if ontologies:
+    ontology_content = schema_text
+    if ontologies and not schema_text:
         ontology_sections = []
         for ontology_path in ontologies:
             try:
