@@ -145,7 +145,7 @@ result = await generate_query(
 result["status"], result["result"]["sparql_query"]
 ```
 
-Without `backend`, `kg` must name an endpoint in the configuration. `nltosparql.schema.build_schema(kg=..., backend=...)` builds the schema digest for `ontology_text`.
+Without `backend`, `kg` must name an endpoint in the configuration. `nltosparql.schema.build_schema(kg=..., backend=..., ontology_files=[...], shapes_files=[...])` builds the schema digest for `ontology_text`. It merges the ontology, SHACL shapes and a profile of the data, which decides what exists. Each class is profiled on a bounded sample of its instances, so the cost grows with the number of classes, not triples. `schema.issues` lists where the shapes or the ontology disagree with the data (also `nltosparql schema --check`).
 
 ## Function-Calling System
 
