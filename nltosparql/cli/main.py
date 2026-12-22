@@ -461,23 +461,30 @@ def validate(query: str, endpoint: str, explain: bool, format_query: bool):
 @click.option('--endpoint', '-e', default='wikidata', help='Endpoint to describe')
 @click.option('--ontology', '-o', 'ontologies', multiple=True,
               help='Ontology file(s) to read the declared schema from (default: read it from the endpoint)')
+@click.option('--shapes', '-s', 'shapes', multiple=True, help='SHACL shapes file(s)')
 @click.option('--no-introspect', is_flag=True,
-              help='Do not query usage statistics (for very large graphs)')
+              help='Do not profile the data (only the ontology and shapes files)')
+@click.option('--check', is_flag=True,
+              help='Print where the shapes or the ontology disagree with the data, not the digest')
 @click.option('--out', 'out_file', default=None, help='Write the digest to this file instead of stdout')
-def schema(endpoint: str, ontologies: tuple, no_introspect: bool, out_file: Optional[str]):
+def schema(endpoint: str, ontologies: tuple, shapes: tuple, no_introspect: bool, check: bool,
+           out_file: Optional[str]):
     """Print a compact schema digest of an endpoint, for use with `query --schema`."""
     from nltosparql.schema import build_schema
     from nltosparql.settings import find_ontology
 
     digest = asyncio.run(build_schema(
         kg=endpoint, ontology_files=[str(find_ontology(o)) for o in ontologies],
-        introspect=not no_introspect))
+        shapes_files=list(shapes), introspect=not no_introspect))
+    text = ("\n".join(digest.issues) + "\n") if check else digest.text
     if out_file:
         with open(out_file, "w", encoding="utf-8") as f:
-            f.write(digest.text)
-        click.echo(f"Wrote {len(digest.text)} characters to {out_file}")
+            f.write(text)
+        click.echo(f"Wrote {len(text)} characters to {out_file}")
     else:
-        click.echo(digest.text, nl=False)
+        click.echo(text, nl=False)
+    for failure in digest.stats.get("failed", []):
+        click.echo(f"warning: {failure}", err=True)
 
 
 def main():

@@ -53,3 +53,27 @@ class MemoryBackend:
         if "EMPTY" in query:
             return SPARQLResult(success=True, results=[], columns=["x"])
         return SPARQLResult(success=True, results=[{"x": "urn:a"}], columns=["x"])
+
+
+class RdflibBackend:
+    """Runs the queries on an in-memory rdflib graph (Turtle text): a real SPARQL engine,
+    so tests exercise the actual queries. `fail` makes queries containing it fail."""
+
+    def __init__(self, turtle, fail=None):
+        import rdflib
+        self.graph = rdflib.Graph()
+        self.graph.parse(data=turtle, format="turtle")
+        self.fail = fail
+        self.queries = []
+
+    async def execute_query(self, query, limit=None, timeout=None):
+        self.queries.append(query)
+        if self.fail and self.fail in query:
+            return SPARQLResult(success=False, error="HTTP 503: timeout")
+        try:
+            result = self.graph.query(query)
+        except Exception as e:  # parse or evaluation errors
+            return SPARQLResult(success=False, error=str(e))
+        cols = [str(v) for v in result.vars]
+        rows = [{c: str(row[c]) for c in cols if row[c] is not None} for row in result]
+        return SPARQLResult(success=True, results=rows, columns=cols)
