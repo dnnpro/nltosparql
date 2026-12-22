@@ -106,6 +106,8 @@ class _Model:
         default_factory=lambda: defaultdict(dict))
     literals: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     values: Dict[str, List[Tuple[str, int]]] = field(default_factory=dict)
+    # property -> [(example, count)], one per value shape, when values come in several shapes
+    shapes: Dict[str, List[Tuple[str, int]]] = field(default_factory=dict)
     introspected: bool = False
 
 
@@ -224,8 +226,44 @@ async def _read_graph(model: _Model, client: SparqlBackend, tbox: bool, introspe
         values: Dict[str, List[Tuple[str, int]]] = defaultdict(list)
         for row in await _select(client, query):
             values[row["p"]].append((row.get("o", ""), _int(row.get("n"))))
-        model.values = {p: sorted(v, key=lambda x: -x[1])[:max_values]
+        model.values = {p: sorted(v, key=lambda x: (-x[1], x[0]))[:max_values]
                         for p, v in values.items()}
+    await _read_shapes(model, client, set(few))
+
+
+def value_shape(value: str) -> str:
+    """Form of a literal: digits become 9, letter runs a ("2003-05" -> "9999-99")."""
+    return re.sub(r"[^\W\d_]+", "a", re.sub(r"\d", "9", value))
+
+
+async def _read_shapes(model: _Model, client: SparqlBackend, listed: Set[str],
+                       max_rows: int = 20000, max_shapes: int = 4) -> None:
+    """For short literals that are mostly digits (years, dates, codes, measures) and come in
+    several forms, keep one example per form: FILTERs written for one form miss the others."""
+    props = {p for p, info in model.literals.items()
+             if p not in listed and 0 < info["max_len"] <= 40 and info["distinct"] > 1}
+    if not props:
+        return
+    query = (f"SELECT ?p ?o (COUNT(*) AS ?n) WHERE {{ VALUES ?p {{ "
+             f"{' '.join(f'<{p}>' for p in sorted(props))} }} ?s ?p ?o . FILTER(isLiteral(?o)) }} "
+             f"GROUP BY ?p ?o LIMIT {max_rows}")
+    by_prop: Dict[str, Dict[str, List[Any]]] = defaultdict(dict)
+    digits: Dict[str, List[int]] = defaultdict(lambda: [0, 0])
+    for row in await _select(client, query):
+        if row.get("p") not in props:
+            continue
+        value, n = row.get("o", ""), _int(row.get("n"))
+        tally = digits[row["p"]]
+        tally[0] += n * any(ch.isdigit() for ch in value)
+        tally[1] += n
+        entry = by_prop[row["p"]].setdefault(value_shape(value), [value, 0])
+        entry[1] += n
+    for p, shapes in by_prop.items():
+        with_digits, total = digits[p]
+        if len(shapes) < 2 or with_digits * 2 < total:
+            continue
+        top = sorted(shapes.values(), key=lambda x: (-x[1], x[0]))
+        model.shapes[p] = [(v, n) for v, n in top[:max_shapes]]
 
 
 # -- prefixes ------------------------------------------------------------------------------
@@ -375,7 +413,7 @@ class _Renderer:
             n = f" ({count})" if self.m.introspected and count else ""
             lines.append(f"{'  ' * depth}- {self.name(c)}{self.label(c)}{n}{extra}"
                          f"{self.comment(c)}")
-            for child in sorted(children.get(c, []), key=lambda x: -self.m.counts.get(x, 0)):
+            for child in sorted(children.get(c, []), key=lambda x: (-self.m.counts.get(x, 0), x)):
                 walk(child, depth + 1, seen)
 
         seen: Set[str] = set()
@@ -388,7 +426,7 @@ class _Renderer:
         targets = self.m.targets.get((c, p)) or {}
         lit = self.m.literals.get(p)
         if targets:
-            top = sorted(targets.items(), key=lambda x: -x[1])[:3]
+            top = sorted(targets.items(), key=lambda x: (-x[1], x[0]))[:3]
             parts.append("→ " + ", ".join(self.name(c) for c, _ in top if not _is_meta(c)))
         elif p in self.m.props and self.m.props[p].ranges and not lit:
             parts.append("→ " + ", ".join(self.name(r) for r in self.m.props[p].ranges[:3]))
@@ -401,6 +439,9 @@ class _Renderer:
                 more = lit["distinct"] - len(vals)
                 kind = f"most frequent of {lit['distinct']}" if more > 0 else "one of"
                 parts.append(f"literal{dtn}, {kind}: {shown}")
+            elif p in self.m.shapes:
+                shown = ", ".join(f"{_q(_short(v, 30))} ({n})" for v, n in self.m.shapes[p])
+                parts.append(f"literal{dtn} in several forms, e.g. {shown}")
             elif lit["max_len"] > 200:
                 parts.append(f"long text (up to {lit['max_len']} chars)")
             else:
@@ -411,7 +452,7 @@ class _Renderer:
         lines: List[str] = []
         if self.m.introspected:
             listed: Dict[str, Set[str]] = {}
-            for c in sorted(shown, key=lambda x: -self.m.counts.get(x, 0)):
+            for c in sorted(shown, key=lambda x: (-self.m.counts.get(x, 0), x)):
                 props = self.m.class_props.get(c) or {}
                 if not props:
                     continue
@@ -422,7 +463,7 @@ class _Renderer:
                     continue
                 listed[c] = set(props)
                 lines.append(f"{self.name(c)}:")
-                ranked = sorted(props.items(), key=lambda x: -x[1])
+                ranked = sorted(props.items(), key=lambda x: (-x[1], x[0]))
                 for p, n in ranked[: self.max_props]:
                     lines.append(f"  {self.name(p)}{self.label(p)} ({n}) "
                                  f"{self.describe_prop(c, p)}"

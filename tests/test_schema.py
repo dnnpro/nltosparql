@@ -44,6 +44,32 @@ def test_digest_with_introspection():
     assert 'e.g. "Anna"' in text
 
 
+def test_digest_shows_the_forms_of_mixed_format_literals():
+    rows = {
+        S.Q_CLASS_COUNTS: [{"c": EX + "Opera", "n": "4"}],
+        S.Q_CLASS_PROPS: [{"c": EX + "Opera", "p": EX + "data", "n": "4"},
+                          {"c": EX + "Opera", "p": EX + "nome", "n": "4"}],
+        S.Q_TARGETS: [],
+        S.Q_LITERALS: [{"p": EX + "data", "d": "4", "n": "4", "ex": "1999", "len": "10", "dt": ""},
+                       {"p": EX + "nome", "d": "4", "n": "4", "ex": "Anna", "len": "9", "dt": ""}],
+        "LIMIT 20000": [{"p": EX + "data", "o": "1999", "n": "1"},
+                        {"p": EX + "data", "o": "2004", "n": "1"},
+                        {"p": EX + "data", "o": "2001-2003", "n": "1"},
+                        {"p": EX + "data", "o": "2017-06-23", "n": "1"},
+                        {"p": EX + "nome", "o": "Anna", "n": "2"},
+                        {"p": EX + "nome", "o": "Gian Luca", "n": "2"}],
+        S.Q_TBOX: [], S.Q_RESTRICTIONS: [],
+    }
+    text = asyncio.run(S.build_schema(backend=MemoryBackend(rows=rows))).text
+    assert 'several forms, e.g. "1999" (2), "2001-2003" (1), "2017-06-23" (1)' in text
+    assert 'e.g. "Anna"' in text and "Gian Luca" not in text  # names: no digits, no forms
+
+
+def test_value_shape():
+    assert S.value_shape("2003-05") == "9999-99"
+    assert S.value_shape("circa 1970") == "a 9999"
+
+
 def test_guess_prefix():
     assert S._guess_prefix("https://www.example.org/ontology#") == "example"
     assert S._guess_prefix("https://ontology.acme.com/core#") == "acme"
