@@ -14,6 +14,7 @@ calls functions (several at once if it likes) and reads their results. It ends b
 from __future__ import annotations
 
 import json
+import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Union
 
@@ -27,15 +28,18 @@ FINISH_FUNCTIONS = ("answer", "cancel")
 RULES = """How to work:
 1. Explore only what the schema does not already tell you: the IRI of a named thing, the
    exact literal values a property uses (for FILTERs), how an entity is described. Keep
-   result limits low (5-10).
+   result limits low (5-10). Independent lookups go in the same turn, as parallel calls.
 2. If a function fails or finds nothing, change the arguments or use another function;
    do not repeat the same call.
-3. Test your query with execute_query, then call answer with exactly that query,
-   including every PREFIX it uses.
-4. You have {turns} turns. On the last one you can only call answer or cancel."""
+3. Answer as soon as your query has the structure the question asks for (the right
+   classes, constraints and output) and returns plausible results. You may call answer
+   directly with an untested query: it is run for you, and you hear back if it fails or
+   returns nothing. Rewording a query that already works rarely improves it and costs a
+   turn; test further only when something is uncertain.
+4. Include every PREFIX the query uses. You have {turns} turns; on the last one you can
+   only call answer or cancel."""
 
-CONTINUE = ("Continue by calling a function. When your tested query is ready, call answer "
-            "with it.")
+CONTINUE = ("Continue by calling a function. When your query is ready, call answer with it.")
 FINAL_TURN = ("No more exploration: call answer now with your best tested query, the one "
               "whose results best answer the question.")
 FINAL_TURN_OR_CANCEL = FINAL_TURN[:-1] + ", or cancel if no query worked."
@@ -83,7 +87,8 @@ class AgentOrchestrator:
         self.function_results: List[Dict[str, Any]] = []
         self.iteration_count = 0
         self.usage: Dict[str, Any] = {"llm_calls": 0, "prompt_tokens": 0,
-                                      "completion_tokens": 0, "cost": 0.0}
+                                      "completion_tokens": 0, "cost": 0.0,
+                                      "turn_log": []}  # per turn: tokens, seconds, result size
         self._tested: Dict[str, int] = {}  # normalized query -> row count
         self._empty_confirmations: set = set()
         self._text_turns = 0
@@ -107,7 +112,7 @@ class AgentOrchestrator:
             parts.append(
                 "Schema of the knowledge graph:\n\n" + self.ontology_content.strip() + "\n\n"
                 "Respect it: classes, property domains and ranges, and the value formats it "
-                "shows. If it already tells you how to write the query, test the query right "
+                "shows. If it already tells you how to write the query, write it right "
                 "away."
             )
         if self.instructions:
@@ -152,6 +157,7 @@ class AgentOrchestrator:
             tools = self._tools(finish)
             tool_choice = ("required" if len(finish) > 1
                            else {"type": "function", "function": {"name": finish[0]}})
+        started = time.perf_counter()
         try:
             response = await self.llm.generate_with_tools(
                 messages=self.conversation_history, tools=tools, tool_choice=tool_choice
@@ -161,6 +167,13 @@ class AgentOrchestrator:
             self._llm_error = str(e)
             return None
         self._add_usage(response)
+        self.usage["turn_log"].append({
+            "turn": self.iteration_count,
+            "prompt_tokens": int(response.usage.get("prompt_tokens") or 0),
+            "completion_tokens": int(response.usage.get("completion_tokens") or 0),
+            "llm_s": round(time.perf_counter() - started, 2),
+            "calls": len(response.function_calls or []),
+            "tool_s": 0.0, "result_chars": 0})
         return response
 
     async def _check_answer(self, sparql: str, last: bool) -> Optional[str]:
@@ -241,7 +254,9 @@ class AgentOrchestrator:
             self.conversation_history.append(LLMMessage(
                 role="assistant", content=response.content or "", tool_calls=calls))
 
+            started = time.perf_counter()
             outcome = await self._run_calls(calls, last)
+            self.usage["turn_log"][-1]["tool_s"] = round(time.perf_counter() - started, 2)
             if outcome is not None:
                 return outcome
 
@@ -292,6 +307,8 @@ class AgentOrchestrator:
         return final
 
     def _reply(self, call: FunctionCall, content: str) -> None:
+        if self.usage["turn_log"]:
+            self.usage["turn_log"][-1]["result_chars"] += len(content)
         self.conversation_history.append(LLMMessage(
             role="tool", name=call.name, tool_call_id=call.tool_call_id, content=content))
 
@@ -301,7 +318,7 @@ class AgentOrchestrator:
         return {
             "iterations": self.iteration_count,
             "function_calls": self.function_results,
-            "usage": dict(self.usage),
+            "usage": {**self.usage, "turn_log": list(self.usage["turn_log"])},
             "conversation_history": [m.model_dump() for m in self.conversation_history],
         }
 

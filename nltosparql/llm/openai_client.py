@@ -17,9 +17,12 @@ class OpenAIClient(BaseLLM):
         max_tokens: int = 2000,
         api_key: Optional[str] = None,
         base_url: Optional[str] = None,
+        extra_body: Optional[Dict[str, Any]] = None,
     ):
         super().__init__(model, temperature, max_tokens)
         self.client = AsyncOpenAI(api_key=api_key, base_url=base_url)
+        # Provider-specific request fields, e.g. {"reasoning": {"enabled": False}}.
+        self.extra_body = dict(extra_body or {})
     
     async def generate(
         self,
@@ -166,9 +169,12 @@ class OpenAIClient(BaseLLM):
             params["tools"] = tools
         if tool_choice:
             params["tool_choice"] = tool_choice
+        extra = dict(self.extra_body)
         if self._is_openrouter():
             # Ask OpenRouter to report the cost of each call in `usage`.
-            params["extra_body"] = {"usage": {"include": True}}
+            extra.setdefault("usage", {"include": True})
+        if extra:
+            params["extra_body"] = extra
 
         response = await self.client.chat.completions.create(**params)
         choice = response.choices[0]
